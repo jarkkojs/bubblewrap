@@ -318,5 +318,105 @@ struct mount_attr
 #define AT_RECURSIVE  0x8000
 #endif
 
+#include <linux/types.h>
+#include <sys/ioctl.h>
+
+#ifndef USERNS_IDMAP_SIZE_VER0
+struct userns_idmap_extent
+{
+  __u32 first;
+  __u32 lower_first;
+  __u32 count;
+  __u32 reserved;
+};
+
+#define USERNS_SETGROUPS_ALLOWED (1U << 0)
+
+struct userns_idmap
+{
+  __u32         nr_uid_extents;
+  __u32         nr_gid_extents;
+  __u32         nr_projid_extents;
+  __u32         reserved;
+  __aligned_u64 uid_extents;
+  __aligned_u64 gid_extents;
+  __aligned_u64 projid_extents;
+};
+
+#define USERNS_IDMAP_SIZE_VER0 40
+#endif
+
+#ifndef NSEXEC_IOCTL_MAGIC
+#define NSEXEC_AUTOKILL    0x00000001U
+#define NSEXEC_IOCTL_MAGIC 0xB9
+#define NSEXEC_GET_NSFD    _IO (NSEXEC_IOCTL_MAGIC, 0x01)
+#define NSEXEC_SHARE_NSFD  _IO (NSEXEC_IOCTL_MAGIC, 0x02)
+#endif
+
+#ifndef FSOPEN_CLOEXEC
+#define FSOPEN_CLOEXEC 0x00000001U
+#endif
+
+#ifndef FSCONFIG_SET_FLAG
+#define FSCONFIG_SET_FLAG   0
+#define FSCONFIG_SET_STRING 1
+#define FSCONFIG_CMD_CREATE 6
+#endif
+
+#ifndef FSCONFIG_SET_NSEXEC
+#define FSCONFIG_SET_NSEXEC 9
+#endif
+
+#ifndef FSMOUNT_CLOEXEC
+#define FSMOUNT_CLOEXEC 0x00000001U
+#endif
+
+#ifndef MOVE_MOUNT_F_SYMLINKS
+#define MOVE_MOUNT_F_SYMLINKS   0x00000001U
+#define MOVE_MOUNT_F_EMPTY_PATH 0x00000004U
+#define MOVE_MOUNT_T_SYMLINKS   0x00000010U
+#define MOVE_MOUNT_T_EMPTY_PATH 0x00000040U
+#endif
+
+#ifndef MOVE_MOUNT_T_MNTNS
+#define MOVE_MOUNT_T_MNTNS 0x00000080U
+#endif
+
+#ifndef MOVE_MOUNT_CLONE
+#define MOVE_MOUNT_CLONE 0x00000400U
+#endif
+
+#ifndef CLONE_INTO_NSEXEC
+#define CLONE_INTO_NSEXEC (1ULL << 38)
+#endif
+
+#ifndef CLONE_ARGS_SIZE_VER3
+#define CLONE_ARGS_SIZE_VER3 96
+#endif
+
+#ifndef P_NSEXEC
+#define P_NSEXEC 4
+#endif
+
 int mount_setattr_wrapper (int dirfd, const char *path, unsigned int flags,
                            struct mount_attr *attr, size_t size);
+int userns_set_idmap_wrapper (int                         fd,
+                              const struct userns_idmap  *map,
+                              size_t                      size,
+                              unsigned int                flags);
+int nsexec_open_wrapper (unsigned int flags);
+int fsopen_wrapper (const char   *fs_name,
+                    unsigned int  flags);
+int fsconfig_wrapper (int          fs_fd,
+                      unsigned int cmd,
+                      const char  *key,
+                      const void  *value,
+                      int          aux);
+int fsmount_wrapper (int          fs_fd,
+                     unsigned int flags,
+                     unsigned int attr_flags);
+int move_mount_wrapper (int          from_dfd,
+                        const char  *from_pathname,
+                        int          to_dfd,
+                        const char  *to_pathname,
+                        unsigned int flags);
