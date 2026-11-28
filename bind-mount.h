@@ -50,6 +50,11 @@ bind_mount_result bind_mount_fd (int           src_fd,
                                  bind_option_t options,
                                  char        **failing_path);
 
+bind_mount_result bind_mount_apply_attrs (int           dest_fd,
+                                          const char   *dest_display,
+                                          bind_option_t options,
+                                          char        **failing_path);
+
 void die_with_bind_result (bind_mount_result res,
                            int               saved_errno,
                            const char       *failing_path,
