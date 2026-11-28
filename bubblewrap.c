@@ -1031,11 +1031,9 @@ setup_op_bind_mount (bind_option_t options,
   setup_op_bind_mount_fd (options, src_fd, src, dest_fd, dest_display);
 }
 
-static void
-setup_op_tmpfs_mount (uint32_t    perms,
-                      size_t      size,
-                      int         dest_fd,
-                      const char *dest_display)
+static char *
+format_tmpfs_options (uint32_t perms,
+                      size_t   size)
 {
   cleanup_free char *mode = NULL;
 
@@ -1049,8 +1047,18 @@ setup_op_tmpfs_mount (uint32_t    perms,
   else
     mode = xasprintf ("mode=%#o", perms);
 
+  return label_mount (mode, opt_file_label);
+}
+
+static void
+setup_op_tmpfs_mount (uint32_t    perms,
+                      size_t      size,
+                      int         dest_fd,
+                      const char *dest_display)
+{
   cleanup_free char *dest_path = fd_to_proc_path (dest_fd);
-  cleanup_free char *opt = label_mount (mode, opt_file_label);
+  cleanup_free char *opt = format_tmpfs_options (perms, size);
+
   if (mount ("tmpfs", dest_path, "tmpfs", MS_NOSUID | MS_NODEV, opt) != 0)
     die_with_mount_error ("Can't mount tmpfs on %s", dest_display);
 }
@@ -1101,9 +1109,10 @@ ensure_node_at (int parent_fd, const char *name, NodeType node_type, int perms,
 
 /* Sets errno on error (!= 0), ignores trailing slashes */
 static int
-ensure_newroot_parents_at (const char *path,
-                           mode_t      mode,
-                           char      **last_component)
+ensure_parents_in_root (const char *root,
+                        const char *path,
+                        mode_t      mode,
+                        char      **last_component)
 {
   cleanup_free char *fn = NULL;
   char *p;
@@ -1117,7 +1126,7 @@ ensure_newroot_parents_at (const char *path,
   fn = xstrdup (path);
   p = fn;
 
-  cleanup_fd int parent_fd = openat_in_root ("/newroot", "/", O_DIRECTORY | O_PATH | O_CLOEXEC);
+  cleanup_fd int parent_fd = openat_in_root (root, "/", O_DIRECTORY | O_PATH | O_CLOEXEC);
 
   while (*p == '/')
     p++;
@@ -1147,18 +1156,18 @@ ensure_newroot_parents_at (const char *path,
 
       char saved = *after_component;
       *after_component = 0;
-      cleanup_fd int new_parent_fd = openat_in_root ("/newroot", fn, O_DIRECTORY | O_PATH | O_CLOEXEC);
+      cleanup_fd int new_parent_fd = openat_in_root (root, fn, O_DIRECTORY | O_PATH | O_CLOEXEC);
       *after_component = saved;
       if (new_parent_fd < 0)
         return -1;
       close (parent_fd);
-      parent_fd = steal_fd(&new_parent_fd);
+      parent_fd = steal_fd (&new_parent_fd);
     }
 
   if (*last_component == NULL)
-    *last_component = xstrdup(".");
+    *last_component = xstrdup (".");
 
-  return steal_fd(&parent_fd);
+  return steal_fd (&parent_fd);
 }
 
 static bool
@@ -1202,6 +1211,170 @@ reopen_newroot_fd (int dest_fd, const char *dest_path)
   return dest_fd;
 }
 
+static int
+prepare_op_dest (const SetupOp *op,
+                 const char    *root,
+                 int            source_mode,
+                 int           *ret_parent_fd,
+                 char         **ret_name)
+{
+  unsigned int parent_mode = 0755;
+  NodeType dest_type = NODE_TYPE_NONE;
+  cleanup_fd int parent_fd = -1;
+  cleanup_fd int dest_fd = -1;
+  cleanup_free char *name = NULL;
+  int dest_mode;
+
+  switch (op->type)
+    {
+    default:
+    case SETUP_MAKE_SYMLINK:
+    case SETUP_SET_HOSTNAME:
+      /* No need to create a base file for these */
+      dest_type = NODE_TYPE_NONE;
+      break;
+
+    case SETUP_REMOUNT_RO_NO_RECURSIVE:
+    case SETUP_CHMOD:
+      dest_type = NODE_TYPE_EXISTING;
+      break;
+
+    case SETUP_MAKE_FILE:
+    case SETUP_MAKE_BIND_FILE:
+    case SETUP_MAKE_RO_BIND_FILE:
+      dest_type = NODE_TYPE_FILE;
+      break;
+
+    case SETUP_BIND_MOUNT:
+    case SETUP_RO_BIND_MOUNT:
+    case SETUP_DEV_BIND_MOUNT:
+      dest_type = (source_mode == S_IFDIR) ? NODE_TYPE_DIR : NODE_TYPE_FILE;
+      break;
+
+    case SETUP_OVERLAY_MOUNT:
+    case SETUP_RO_OVERLAY_MOUNT:
+    case SETUP_TMP_OVERLAY_MOUNT:
+    case SETUP_OVERLAY_SRC:
+    case SETUP_MOUNT_PROC:
+    case SETUP_MOUNT_DEV:
+    case SETUP_MOUNT_TMPFS:
+    case SETUP_MOUNT_MQUEUE:
+    case SETUP_MAKE_DIR:
+      dest_type = NODE_TYPE_DIR;
+      break;
+    }
+
+  /* If we're creating a file that is inaccessible by the owning group,
+   * try to achieve least-astonishment by creating parents also
+   * inaccessible by that group. */
+  if (op->perms >= 0 &&
+      (op->perms & 0070) == 0)
+    parent_mode &= ~0050U;
+
+  /* The same, but for users other than the owner and group. */
+  if (op->perms >= 0 &&
+      (op->perms & 0007) == 0)
+    parent_mode &= ~0005U;
+
+  parent_fd = ensure_parents_in_root (root, op->dest, parent_mode, &name);
+  if (parent_fd < 0)
+    die_with_error ("Can't mkdir parents for %s", op->dest);
+
+  if (dest_type != NODE_TYPE_NONE)
+    {
+      bool writable_fd = (op->type == SETUP_MAKE_FILE);
+      int node_perms = (op->type == SETUP_MAKE_DIR || op->type == SETUP_MAKE_FILE) ? op->perms : -1;
+
+      /* Note: dest_fd is O_NOFOLLOW, and O_PATH unless writable_fd */
+      dest_fd = ensure_node_at (parent_fd, name, dest_type, node_perms, writable_fd);
+      if (dest_fd < 0)
+        die_with_error ("Can't create file %s", op->dest);
+
+      dest_mode = get_file_mode (dest_fd);
+      if (dest_mode < 0)
+        die_with_error ("Can't get type of dest %s", op->dest);
+
+      /* For security reasons, we don't mount on symlink targets, because mount will
+         follow the symlink and create a mountpoint in the target location. This is
+         generally not expected and might allow you to use symlinks to control
+         the mount layout in potentially dangerous ways. */
+      if (op_type_is_mount (op->type) && dest_mode == S_IFLNK)
+        die ("Can't mount on symlink destination %s", op->dest);
+
+      if (dest_type == NODE_TYPE_DIR && dest_mode != S_IFDIR)
+        die ("Destination is not a directory %s", op->dest);
+
+      if (dest_type == NODE_TYPE_FILE && dest_mode == S_IFDIR)
+        die ("Destination is not a file %s", op->dest);
+    }
+
+  *ret_parent_fd = steal_fd (&parent_fd);
+  *ret_name = steal_pointer (&name);
+  return steal_fd (&dest_fd);
+}
+
+/* When using bind-fd, there is a race condition between resolving the fd as a
+ * magic symlink and mounting it, where someone could replace what is at the
+ * symlink target. Verify after the mount that the target matches op_fd. */
+static void
+verify_and_close_bind_fd (int        *op_fd,
+                          const char *root,
+                          const char *dest)
+{
+  struct stat fd_st, mount_st;
+  cleanup_fd int mounted_fd = -1;
+
+  if (*op_fd < 0)
+    return;
+
+  mounted_fd = openat_in_root (root, dest, O_PATH);
+  if (mounted_fd < 0)
+    die_with_error ("Can't reopen %s", dest);
+
+  if (fstat (*op_fd, &fd_st) != 0)
+    die_with_error ("Can't stat fd %d", *op_fd);
+  if (fstat (mounted_fd, &mount_st) != 0)
+    die_with_error ("Can't stat mount at %s", dest);
+
+  if (fd_st.st_ino != mount_st.st_ino ||
+      fd_st.st_dev != mount_st.st_dev)
+    die_with_error ("Race condition binding dirfd");
+
+  close (*op_fd);
+  *op_fd = -1;
+}
+
+static void
+create_symlink_at (int         parent_fd,
+                   const char *name,
+                   const char *source,
+                   const char *dest_display)
+{
+  assert (source != NULL);
+  if (symlinkat (source, parent_fd, name) != 0)
+    {
+      if (errno == EEXIST)
+        {
+          char buf[PATH_MAX + 1];
+          ssize_t len = readlinkat (parent_fd, name, buf, sizeof (buf) - 1);
+          if (len < 0)
+            {
+              if (errno == EINVAL)
+                die ("Can't make symlink at %s: destination exists and is not a symlink", dest_display);
+              else
+                die_with_error ("Can't make symlink at %s: destination exists, and cannot read symlink target", dest_display);
+            }
+          buf[len] = '\0';
+
+          if (strcmp (buf, source) == 0)
+            return;
+
+          die ("Can't make symlink at %s: existing destination is %s", dest_display, buf);
+        }
+      die_with_error ("Can't make symlink at %s", dest_display);
+    }
+}
+
 static void
 setup_newroot (bool unshare_pid)
 {
@@ -1215,7 +1388,6 @@ setup_newroot (bool unshare_pid)
       cleanup_fd int parent_fd = -1;
       cleanup_free char *name = NULL;
       int source_mode = 0;
-      int dest_mode = 0;
       unsigned int i;
 
       if (op->source &&
@@ -1252,90 +1424,7 @@ setup_newroot (bool unshare_pid)
 
       if (op->dest &&
           (op->flags & NO_CREATE_DEST) == 0)
-        {
-          unsigned parent_mode = 0755;
-          NodeType dest_type = NODE_TYPE_NONE;
-
-          switch (op->type)
-            {
-            default:
-            case SETUP_MAKE_SYMLINK:
-            case SETUP_SET_HOSTNAME:
-              /* No need to create a base file for these */
-              dest_type = NODE_TYPE_NONE;
-              break;
-            case SETUP_REMOUNT_RO_NO_RECURSIVE:
-            case SETUP_CHMOD:
-              dest_type = NODE_TYPE_EXISTING;
-              break;
-            case SETUP_MAKE_FILE:
-            case SETUP_MAKE_BIND_FILE:
-            case SETUP_MAKE_RO_BIND_FILE:
-              dest_type = NODE_TYPE_FILE;
-              break;
-            case SETUP_BIND_MOUNT:
-            case SETUP_RO_BIND_MOUNT:
-            case SETUP_DEV_BIND_MOUNT:
-              dest_type = (source_mode == S_IFDIR) ? NODE_TYPE_DIR : NODE_TYPE_FILE;
-              break;
-            case SETUP_OVERLAY_MOUNT:
-            case SETUP_RO_OVERLAY_MOUNT:
-            case SETUP_TMP_OVERLAY_MOUNT:
-            case SETUP_OVERLAY_SRC:
-            case SETUP_MOUNT_PROC:
-            case SETUP_MOUNT_DEV:
-            case SETUP_MOUNT_TMPFS:
-            case SETUP_MOUNT_MQUEUE:
-            case SETUP_MAKE_DIR:
-              dest_type = NODE_TYPE_DIR;
-              break;
-            }
-
-          /* If we're creating a file that is inaccessible by the owning group,
-           * try to achieve least-astonishment by creating parents also
-           * inaccessible by that group. */
-          if (op->perms >= 0 &&
-              (op->perms & 0070) == 0)
-            parent_mode &= ~0050U;
-
-          /* The same, but for users other than the owner and group. */
-          if (op->perms >= 0 &&
-              (op->perms & 0007) == 0)
-            parent_mode &= ~0005U;
-
-          parent_fd = ensure_newroot_parents_at (op->dest, parent_mode, &name);
-
-          if (parent_fd < 0)
-            die_with_error ("Can't mkdir parents for %s", op->dest);
-
-          if (dest_type != NODE_TYPE_NONE)
-            {
-              bool writable_fd = (op->type == SETUP_MAKE_FILE);
-              int node_perms = (op->type == SETUP_MAKE_DIR || op->type == SETUP_MAKE_FILE) ? op->perms : -1;
-
-              /* Note: dest_fd is O_NOFOLLOW, and O_PATH unless writable_fd */
-              dest_fd = ensure_node_at (parent_fd, name, dest_type, node_perms, writable_fd);
-              if (dest_fd < 0)
-                die_with_error ("Can't create file %s", op->dest);
-
-              dest_mode = get_file_mode (dest_fd);
-              if (dest_mode < 0)
-                die_with_error("Can't get type of dest %s", op->dest);
-
-              /* For security reasons, we don't mount on symlink targets, because mount will
-                 follow the symlink and create a mountpoint in the target location. This is
-                 generally not expected and might allow you to use symlinks to control
-                 the mount layout in potentially dangerous ways. */
-              if (op_type_is_mount (op->type) && dest_mode == S_IFLNK)
-                die ("Can't mount on symlink destination %s", op->dest);
-
-              if (dest_type == NODE_TYPE_DIR && dest_mode != S_IFDIR)
-                die ("Destination is not a directory %s", op->dest);
-
-              if (dest_type == NODE_TYPE_FILE && dest_mode == S_IFDIR)
-                die ("Destination is not a file %s", op->dest);
-            }
-        }
+        dest_fd = prepare_op_dest (op, "/newroot", source_mode, &parent_fd, &name);
 
       switch (op->type)
         {
@@ -1355,31 +1444,7 @@ setup_newroot (bool unshare_pid)
               bind_flags |= BIND_DEVICES;
 
             setup_op_bind_mount_fd (bind_flags, source_fd, op->source, dest_fd, op->dest);
-
-            /* When using bind-fd, there is a race condition between resolving the fd as a magic symlink
-             * and mounting it, where someone could replace what is at the symlink target. Ideally
-             * we would not even resolve the symlink and directly bind-mount from the fd, but unfortunately
-             * we can't do that, because its not permitted to bind mount a fd from another user namespace.
-             * So, we verify after the mount that the target is what we expect. */
-            if (op->fd >= 0)
-              {
-                struct stat fd_st, mount_st;
-                cleanup_fd int mounted_fd = openat_in_root ("/newroot", op->dest, O_PATH);
-                if (mounted_fd < 0)
-                  die_with_error ("Can't reopen %s", op->dest);
-
-                if (fstat (op->fd, &fd_st) != 0)
-                  die_with_error ("Can't stat fd %d", op->fd);
-                if (fstat (mounted_fd, &mount_st) != 0)
-                  die_with_error ("Can't stat mount at %s", op->dest);
-
-                if (fd_st.st_ino != mount_st.st_ino ||
-                    fd_st.st_dev != mount_st.st_dev)
-                  die_with_error ("Race condition binding dirfd");
-
-                close (op->fd);
-                op->fd = -1;
-              }
+            verify_and_close_bind_fd (&op->fd, "/newroot", op->dest);
 
             break;
           }
@@ -1656,29 +1721,7 @@ setup_newroot (bool unshare_pid)
           break;
 
         case SETUP_MAKE_SYMLINK:
-          assert (op->source != NULL);  /* guaranteed by the constructor */
-          if (symlinkat (op->source, parent_fd, name) != 0)
-            {
-              if (errno == EEXIST)
-                {
-                  char buf[PATH_MAX + 1];
-                  ssize_t len = readlinkat (parent_fd, name, buf, sizeof (buf) - 1);
-                  if (len < 0)
-                    {
-                      if (errno == EINVAL)
-                        die ("Can't make symlink at %s: destination exists and is not a symlink", op->dest);
-                      else
-                        die_with_error ("Can't make symlink at %s: destination exists, and cannot read symlink target", op->dest);
-                    }
-                  buf[len] = '\0';
-
-                  if (strcmp (buf, op->source) == 0)
-                    break;
-
-                  die ("Can't make symlink at %s: existing destination is %s", op->dest, buf);
-                }
-              die_with_error ("Can't make symlink at %s", op->dest);
-            }
+          create_symlink_at (parent_fd, name, op->source, op->dest);
           break;
 
         case SETUP_SET_HOSTNAME:
@@ -2968,164 +3011,294 @@ namespace_ids_write (int    fd,
     }
 }
 
-int
-main (int    argc,
-      char **argv)
+static int
+report_and_monitor_sandbox (pid_t child_pid,
+                            int   event_fd,
+                            int   child_wait_fd,
+                            int   setup_finished_fd)
 {
+  uint64_t val;
+  int res UNUSED;
+
+  /* Discover namespace ids before we drop privileges */
+  namespace_ids_read (child_pid);
+
+  /* Initial launched process, wait for pid 1 or exec:ed command to exit */
+
+  if (opt_userns2_fd != -1 && setns (opt_userns2_fd, CLONE_NEWUSER) != 0)
+    die_with_error ("Setting userns2 failed");
+
+  /* We don't need any privileges in the launcher, drop them immediately. */
+  drop_privs (false);
+
+  /* Optionally bind our lifecycle to that of the parent */
+  handle_die_with_parent ();
+
+  if (opt_info_fd != -1)
+    {
+      cleanup_free char *output = xasprintf ("{\n    \"child-pid\": %i", child_pid);
+      dump_info (opt_info_fd, output, true);
+      namespace_ids_write (opt_info_fd, false);
+      dump_info (opt_info_fd, "\n}\n", true);
+      close (opt_info_fd);
+    }
+  if (opt_json_status_fd != -1)
+    {
+      cleanup_free char *output = xasprintf ("{ \"child-pid\": %i", child_pid);
+      dump_info (opt_json_status_fd, output, true);
+      namespace_ids_write (opt_json_status_fd, true);
+      dump_info (opt_json_status_fd, " }\n", true);
+    }
+
+  if (opt_userns_block_fd != -1)
+    {
+      char b[1];
+      (void) TEMP_FAILURE_RETRY (read (opt_userns_block_fd, b, 1));
+      close (opt_userns_block_fd);
+    }
+
+  if (child_wait_fd != -1)
+    {
+      /* Let child run now that the uid maps are set up */
+      val = 1;
+      res = TEMP_FAILURE_RETRY (write (child_wait_fd, &val, 8));
+      /* Ignore res, if e.g. the child died and closed child_wait_fd we don't want to error out here */
+      close (child_wait_fd);
+    }
+
+  return monitor_child (event_fd, child_pid, setup_finished_fd);
+}
+
+static int
+finish_sandbox_and_exec (int     event_fd,
+                         int     setup_finished_fd,
+                         uid_t   ns_uid,
+                         gid_t   ns_gid,
+                         mode_t  old_umask,
+                         char   *old_cwd,
+                         char  **argv)
+{
+  const char *new_cwd;
+  const char *exec_path = NULL;
+  pid_t pid;
+  int res UNUSED;
+
+  if (opt_userns2_fd != -1 && setns (opt_userns2_fd, CLONE_NEWUSER) != 0)
+    die_with_error ("Setting userns2 failed");
+
+  if (opt_unshare_user && opt_userns_block_fd == -1 &&
+      (ns_uid != opt_sandbox_uid || ns_gid != opt_sandbox_gid ||
+       opt_disable_userns))
+    {
+      /* Here we create a second level userns inside the first one. This is
+         used for one or more of these reasons:
+
+         * The 1st level namespace has a different uid/gid than the
+           requested due to requirements of beeing root in the first
+           level due for mounting devpts (opt_needs_devpts).
+
+         * To disable user namespaces we set max_user_namespaces and then
+           create the second namespace so that the sandbox cannot undo this
+           change.
+      */
+
+      if (opt_disable_userns)
+        {
+          cleanup_fd int sysctl_fd = -1;
+
+          sysctl_fd = TEMP_FAILURE_RETRY (openat (proc_fd, "sys/user/max_user_namespaces", O_WRONLY));
+
+          if (sysctl_fd < 0)
+            die_with_error ("cannot open /proc/sys/user/max_user_namespaces");
+
+          if (write_to_fd (sysctl_fd, "1", 1) < 0)
+            die_with_error ("sysctl user.max_user_namespaces = 1");
+        }
+
+      if (unshare (CLONE_NEWUSER))
+        die_with_error ("unshare user ns");
+
+      /* We're in a new user namespace, we got back the bounding set, clear it again */
+      drop_cap_bounding_set (false);
+
+      write_uid_gid_map (opt_sandbox_uid, ns_uid,
+                         opt_sandbox_gid, ns_gid,
+                         -1, false, false);
+    }
+
+  if (opt_disable_userns || opt_assert_userns_disabled)
+    {
+      /* Verify that we can't make a new userns again */
+      res = unshare (CLONE_NEWUSER);
+
+      if (res == 0)
+        die ("creation of new user namespaces was not disabled as requested");
+    }
+
+  /* All privileged ops are done now, so drop caps we don't need */
+  drop_privs (true);
+
+  if (opt_block_fd != -1)
+    {
+      char b[1];
+      (void) TEMP_FAILURE_RETRY (read (opt_block_fd, b, 1));
+      close (opt_block_fd);
+    }
+
+  if (opt_seccomp_fd != -1)
+    {
+      assert (seccomp_programs == NULL);
+      /* takes ownership of fd */
+      seccomp_program_new (&opt_seccomp_fd);
+    }
+
+  umask (old_umask);
+
+  new_cwd = "/";
+  if (opt_chdir_path)
+    {
+      if (chdir (opt_chdir_path))
+        die_with_error ("Can't chdir to %s", opt_chdir_path);
+      new_cwd = opt_chdir_path;
+    }
+  else if (old_cwd != NULL && chdir (old_cwd) == 0)
+    {
+      /* If the old cwd is mapped in the sandbox, go there */
+      new_cwd = old_cwd;
+    }
+  else
+    {
+      /* If the old cwd is not mapped, go to home */
+      const char *home = getenv ("HOME");
+      if (home != NULL &&
+          chdir (home) == 0)
+        new_cwd = home;
+    }
+  xsetenv ("PWD", new_cwd, 1);
+  free (old_cwd);
+
+  if (opt_new_session &&
+      setsid () == (pid_t) -1)
+    die_with_error ("setsid");
+
+  if (label_exec (opt_exec_label) == -1)
+    die_with_error ("label_exec %s", argv[0]);
+
+  debug ("forking for child");
+
+  if (!opt_as_pid_1 && (opt_unshare_pid || lock_files != NULL || opt_sync_fd_count > 0))
+    {
+      /* We have to have a pid 1 in the pid namespace, because
+       * otherwise we'll get a bunch of zombies as nothing reaps
+       * them. Alternatively if we're using sync_fd or lock_files we
+       * need some process to own these.
+       */
+
+      pid = fork ();
+      if (pid == -1)
+        die_with_error ("Can't fork for pid 1");
+
+      if (pid != 0)
+        {
+          drop_all_caps (false);
+
+          /* Close fds in pid 1, except stdio and optionally event_fd
+             (for syncing pid 2 lifetime with monitor_child) and
+             opt_sync_fd (for syncing sandbox lifetime with outside
+             process).
+             Any other fds will been passed on to the child though. */
+          {
+            int *dont_close = xcalloc (opt_sync_fd_count + 2, sizeof (int));
+            int j = 0;
+            int k;
+            if (event_fd != -1)
+              dont_close[j++] = event_fd;
+            for (k = 0; k < opt_sync_fd_count; k++)
+              dont_close[j++] = opt_sync_fd[k];
+            dont_close[j++] = -1;
+            fdwalk (close_extra_fds, dont_close);
+            free (dont_close);
+          }
+
+          return do_init (event_fd, pid);
+        }
+    }
+
+  debug ("launch executable %s", argv[0]);
+
+  if (proc_fd != -1)
+    close (proc_fd);
+
+  /* If we are using --as-pid-1 leak the sync fd into the sandbox.
+     --sync-fd will still work unless the container process doesn't close this file.  */
+  if (!opt_as_pid_1)
+    {
+      int k;
+      for (k = 0; k < opt_sync_fd_count; k++)
+        close (opt_sync_fd[k]);
+    }
+
+  /* We want sigchild in the child */
+  unblock_sigchild ();
+
+  /* Optionally bind our lifecycle */
+  handle_die_with_parent ();
+
+  set_ambient_capabilities ();
+
+  if (opt_umask != -1)
+    umask ((mode_t) opt_umask);
+
+  /* Should be the last thing before execve() so that filters don't
+   * need to handle anything above */
+  seccomp_programs_apply ();
+
+  if (setup_finished_fd != -1)
+    {
+      char data = 0;
+      res = write_to_fd (setup_finished_fd, &data, 1);
+      /* Ignore res, if e.g. the parent died and closed setup_finished_pipe[0]
+         we don't want to error out here */
+    }
+
+  exec_path = argv[0];
+  if (opt_argv0 != NULL)
+    argv[0] = (char *) opt_argv0;
+
+  if (execvp (exec_path, argv) == -1)
+    {
+      if (setup_finished_fd != -1)
+        {
+          int saved_errno = errno;
+          char data = 0;
+          res = write_to_fd (setup_finished_fd, &data, 1);
+          errno = saved_errno;
+          /* Ignore res, if e.g. the parent died and closed setup_finished_pipe[0]
+             we don't want to error out here */
+        }
+      die_with_error ("execvp %s", exec_path);
+    }
+
+  return 0;
+}
+
+static int
+spawn_legacy_sandbox (int    event_fd,
+                      int    setup_finished_pipe[2],
+                      char **argv)
+{
+  const char *base_path = "/tmp";
   mode_t old_umask;
-  const char *base_path = NULL;
   int clone_flags;
   char *old_cwd = NULL;
   pid_t pid;
-  int event_fd = -1;
   int child_wait_fd = -1;
-  int setup_finished_pipe[] = {-1, -1};
-  const char *new_cwd;
   uid_t ns_uid;
   gid_t ns_gid;
-  struct stat sbuf;
   uint64_t val;
   int res UNUSED;
-  cleanup_free char *args_data UNUSED = NULL;
   int intermediate_pids_sockets[2] = {-1, -1};
-  const char *exec_path = NULL;
   int i;
-  struct sigaction sa = {};
-
-  /* Handle --version early on before we try to acquire/drop
-   * any capabilities so it works in a build environment;
-   * right now flatpak's build runs bubblewrap --version.
-   * https://github.com/projectatomic/bubblewrap/issues/185
-   */
-  if (argc == 2 && (strcmp (argv[1], "--version") == 0))
-    print_version_and_exit ();
-
-  /* Reset SIGCHILD to SIG_DFL allowing signalfd working properly
-   * if the parent process had set SIGCHLD to SIG_IGN. */
-  sigemptyset (&sa.sa_mask);
-  sa.sa_handler = SIG_DFL;
-  sigaction (SIGCHLD, &sa, NULL);
-
-  real_uid = getuid ();
-  real_gid = getgid ();
-
-  /* Get the (optional) privileges we need */
-  acquire_privs ();
-
-#ifdef BWRAP_DEBUG
-  if (getenv ("DEBUG_INVOCATION") != NULL)
-    bwrap_is_debugging = true;
-#endif
-
-  /* Never gain any more privs during exec */
-  if (prctl (PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
-    die_with_error ("prctl(PR_SET_NO_NEW_PRIVS) failed");
-
-  /* The initial code is run with high permissions
-     (i.e. CAP_SYS_ADMIN), so take lots of care. */
-
-  read_overflowids ();
-
-  argv0 = argv[0];
-
-  if (isatty (1))
-    host_tty_dev = ttyname (1);
-
-  argv++;
-  argc--;
-
-  if (argc <= 0)
-    usage (EXIT_FAILURE, stderr);
-
-  parse_args (&argc, (const char ***) &argv);
-
-  /* suck the args into a cleanup_free variable to control their lifecycle */
-  args_data = opt_args_data;
-  opt_args_data = NULL;
-
-  if (opt_userns_block_fd != -1 && !opt_unshare_user)
-    die ("--userns-block-fd requires --unshare-user");
-
-  if (opt_userns_block_fd != -1 && opt_info_fd == -1)
-    die ("--userns-block-fd requires --info-fd");
-
-  if (opt_userns_fd != -1 && opt_unshare_user)
-    die ("--userns is not compatible with --unshare-user");
-
-  if (opt_userns_fd != -1 && opt_unshare_user_try)
-    die ("--userns is not compatible with --unshare-user-try");
-
-  if (opt_disable_userns && !opt_unshare_user)
-    die ("--disable-userns requires --unshare-user");
-
-  if (opt_disable_userns && opt_userns_block_fd != -1)
-    die ("--disable-userns is not compatible with --userns-block-fd");
-
-  /* We have to do this if we we're not root, so let's just DWIM */
-  if (getuid () != 0 && opt_userns_fd == -1)
-    opt_unshare_user = true;
-
-  if (opt_unshare_user_try &&
-      stat ("/proc/self/ns/user", &sbuf) == 0)
-    {
-      bool disabled = false;
-
-      /* RHEL7 has a kernel module parameter that lets you enable user namespaces */
-      if (stat ("/sys/module/user_namespace/parameters/enable", &sbuf) == 0)
-        {
-          cleanup_free char *enable = NULL;
-          enable = load_file_at (AT_FDCWD, "/sys/module/user_namespace/parameters/enable");
-          if (enable != NULL && enable[0] == 'N')
-            disabled = true;
-        }
-
-      /* Check for max_user_namespaces */
-      if (stat ("/proc/sys/user/max_user_namespaces", &sbuf) == 0)
-        {
-          cleanup_free char *max_user_ns = NULL;
-          max_user_ns = load_file_at (AT_FDCWD, "/proc/sys/user/max_user_namespaces");
-          if (max_user_ns != NULL && strcmp(max_user_ns, "0\n") == 0)
-            disabled = true;
-        }
-
-      /* Debian lets you disable *unprivileged* user namespaces. However this is not
-         a problem if we're privileged, and if we're not then opt_unshare_user is true
-         already, and there is not much we can do, it's just a non-working setup. */
-
-      if (!disabled)
-        opt_unshare_user = true;
-    }
-
-  if (argc <= 0)
-    usage (EXIT_FAILURE, stderr);
-
-  debug ("Creating root mount point");
-
-  if (opt_sandbox_uid == (uid_t)-1)
-    opt_sandbox_uid = real_uid;
-  if (opt_sandbox_gid == (gid_t)-1)
-    opt_sandbox_gid = real_gid;
-
-  if (!opt_unshare_user && opt_userns_fd == -1 && opt_sandbox_uid != real_uid)
-    die ("Specifying --uid requires --unshare-user or --userns");
-
-  if (!opt_unshare_user && opt_userns_fd == -1 && opt_sandbox_gid != real_gid)
-    die ("Specifying --gid requires --unshare-user or --userns");
-
-  if (!opt_unshare_uts && opt_sandbox_hostname != NULL)
-    die ("Specifying --hostname requires --unshare-uts");
-
-  if (opt_as_pid_1 && !opt_unshare_pid)
-    die ("Specifying --as-pid-1 requires --unshare-pid");
-
-  if (opt_as_pid_1 && lock_files != NULL)
-    die ("Specifying --as-pid-1 and --lock-file is not permitted");
-
-  /* We need to read stuff from proc during the pivot_root dance, etc.
-     Lets keep a fd to it open */
-  proc_fd = TEMP_FAILURE_RETRY (open ("/proc", O_PATH));
-  if (proc_fd == -1)
-    die_with_error ("Can't open /proc");
 
   /* We need *some* mountpoint where we can mount the root tmpfs.
    * Because we use pivot_root, it won't appear to be mounted from
@@ -3133,19 +3306,6 @@ main (int    argc,
    * that is sure to exist, that is sure to not be a symlink controlled
    * by someone malicious, and that we won't immediately need to
    * access ourselves. */
-  base_path = "/tmp";
-
-  debug ("creating new namespace");
-
-  if (opt_unshare_pid && !opt_as_pid_1)
-    {
-      event_fd = eventfd (0, EFD_CLOEXEC | EFD_NONBLOCK);
-      if (event_fd == -1)
-        die_with_error ("eventfd()");
-    }
-
-  /* We block sigchild here so that we can use signalfd in the monitor. */
-  block_sigchild ();
 
   clone_flags = SIGCHLD | CLONE_NEWNS;
   if (opt_unshare_user)
@@ -3159,35 +3319,11 @@ main (int    argc,
   if (opt_unshare_uts)
     clone_flags |= CLONE_NEWUTS;
   if (opt_unshare_cgroup)
-    {
-      if (stat ("/proc/self/ns/cgroup", &sbuf))
-        {
-          if (errno == ENOENT)
-            die ("Cannot create new cgroup namespace because the kernel does not support it");
-          else
-            die_with_error ("stat on /proc/self/ns/cgroup failed");
-        }
-      clone_flags |= CLONE_NEWCGROUP;
-    }
-  if (opt_unshare_cgroup_try)
-    {
-      opt_unshare_cgroup = !stat ("/proc/self/ns/cgroup", &sbuf);
-      if (opt_unshare_cgroup)
-        clone_flags |= CLONE_NEWCGROUP;
-    }
+    clone_flags |= CLONE_NEWCGROUP;
 
   child_wait_fd = eventfd (0, EFD_CLOEXEC);
   if (child_wait_fd == -1)
     die_with_error ("eventfd()");
-
-  /* Track whether pre-exec setup finished if we're reporting process exit */
-  if (opt_json_status_fd != -1)
-    {
-      int ret;
-      ret = pipe2 (setup_finished_pipe, O_CLOEXEC);
-      if (ret == -1)
-        die_with_error ("pipe2()");
-    }
 
   /* Switch to the custom user ns before the clone, gets us privs in that ns (assuming its a child of the current and thus allowed) */
   if (opt_userns_fd != -1 && setns (opt_userns_fd, CLONE_NEWUSER) != 0)
@@ -3222,13 +3358,9 @@ main (int    argc,
       die_with_error ("Creating new namespace failed");
     }
 
-  ns_uid = opt_sandbox_uid;
-  ns_gid = opt_sandbox_gid;
-
   if (pid != 0)
     {
       /* Parent, outside sandbox, privileged (initially) */
-
       if (intermediate_pids_sockets[0] != -1)
         {
           close (intermediate_pids_sockets[1]);
@@ -3236,50 +3368,7 @@ main (int    argc,
           close (intermediate_pids_sockets[0]);
         }
 
-      /* Discover namespace ids before we drop privileges */
-      namespace_ids_read (pid);
-
-      /* Initial launched process, wait for pid 1 or exec:ed command to exit */
-
-      if (opt_userns2_fd != -1 && setns (opt_userns2_fd, CLONE_NEWUSER) != 0)
-        die_with_error ("Setting userns2 failed");
-
-      /* We don't need any privileges in the launcher, drop them immediately. */
-      drop_privs (false);
-
-      /* Optionally bind our lifecycle to that of the parent */
-      handle_die_with_parent ();
-
-      if (opt_info_fd != -1)
-        {
-          cleanup_free char *output = xasprintf ("{\n    \"child-pid\": %i", pid);
-          dump_info (opt_info_fd, output, true);
-          namespace_ids_write (opt_info_fd, false);
-          dump_info (opt_info_fd, "\n}\n", true);
-          close (opt_info_fd);
-        }
-      if (opt_json_status_fd != -1)
-        {
-          cleanup_free char *output = xasprintf ("{ \"child-pid\": %i", pid);
-          dump_info (opt_json_status_fd, output, true);
-          namespace_ids_write (opt_json_status_fd, true);
-          dump_info (opt_json_status_fd, " }\n", true);
-        }
-
-      if (opt_userns_block_fd != -1)
-        {
-          char b[1];
-          (void) TEMP_FAILURE_RETRY (read (opt_userns_block_fd, b, 1));
-          close (opt_userns_block_fd);
-        }
-
-      /* Let child run now that the uid maps are set up */
-      val = 1;
-      res = TEMP_FAILURE_RETRY (write (child_wait_fd, &val, 8));
-      /* Ignore res, if e.g. the child died and closed child_wait_fd we don't want to error out here */
-      close (child_wait_fd);
-
-      return monitor_child (event_fd, pid, setup_finished_pipe[0]);
+      return report_and_monitor_sandbox (pid, event_fd, child_wait_fd, setup_finished_pipe[0]);
     }
 
   if (opt_pidns_fd != -1)
@@ -3466,201 +3555,186 @@ main (int    argc,
       die_with_error ("chdir /");
   }
 
-  if (opt_userns2_fd != -1 && setns (opt_userns2_fd, CLONE_NEWUSER) != 0)
-    die_with_error ("Setting userns2 failed");
+  return finish_sandbox_and_exec (event_fd, setup_finished_pipe[1],
+                                  ns_uid, ns_gid, old_umask, old_cwd, argv);
+}
 
-  if (opt_unshare_user && opt_userns_block_fd == -1 &&
-      (ns_uid != opt_sandbox_uid || ns_gid != opt_sandbox_gid ||
-       opt_disable_userns))
+int
+main (int    argc,
+      char **argv)
+{
+  int event_fd = -1;
+  int setup_finished_pipe[] = {-1, -1};
+  struct stat sbuf;
+  cleanup_free char *args_data UNUSED = NULL;
+  struct sigaction sa = {};
+
+  /* Handle --version early on before we try to acquire/drop
+   * any capabilities so it works in a build environment;
+   * right now flatpak's build runs bubblewrap --version.
+   * https://github.com/projectatomic/bubblewrap/issues/185
+   */
+  if (argc == 2 && (strcmp (argv[1], "--version") == 0))
+    print_version_and_exit ();
+
+  /* Reset SIGCHILD to SIG_DFL allowing signalfd working properly
+   * if the parent process had set SIGCHLD to SIG_IGN. */
+  sigemptyset (&sa.sa_mask);
+  sa.sa_handler = SIG_DFL;
+  sigaction (SIGCHLD, &sa, NULL);
+
+  real_uid = getuid ();
+  real_gid = getgid ();
+
+  /* Get the (optional) privileges we need */
+  acquire_privs ();
+
+#ifdef BWRAP_DEBUG
+  if (getenv ("DEBUG_INVOCATION") != NULL)
+    bwrap_is_debugging = true;
+#endif
+
+  /* Never gain any more privs during exec */
+  if (prctl (PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+    die_with_error ("prctl(PR_SET_NO_NEW_PRIVS) failed");
+
+  /* The initial code is run with high permissions
+     (i.e. CAP_SYS_ADMIN), so take lots of care. */
+
+  read_overflowids ();
+
+  argv0 = argv[0];
+
+  if (isatty (1))
+    host_tty_dev = ttyname (1);
+
+  argv++;
+  argc--;
+
+  if (argc <= 0)
+    usage (EXIT_FAILURE, stderr);
+
+  parse_args (&argc, (const char ***) &argv);
+
+  /* suck the args into a cleanup_free variable to control their lifecycle */
+  args_data = opt_args_data;
+  opt_args_data = NULL;
+
+  if (opt_userns_block_fd != -1 && !opt_unshare_user)
+    die ("--userns-block-fd requires --unshare-user");
+
+  if (opt_userns_block_fd != -1 && opt_info_fd == -1)
+    die ("--userns-block-fd requires --info-fd");
+
+  if (opt_userns_fd != -1 && opt_unshare_user)
+    die ("--userns is not compatible with --unshare-user");
+
+  if (opt_userns_fd != -1 && opt_unshare_user_try)
+    die ("--userns is not compatible with --unshare-user-try");
+
+  if (opt_disable_userns && !opt_unshare_user)
+    die ("--disable-userns requires --unshare-user");
+
+  if (opt_disable_userns && opt_userns_block_fd != -1)
+    die ("--disable-userns is not compatible with --userns-block-fd");
+
+  /* We have to do this if we we're not root, so let's just DWIM */
+  if (getuid () != 0 && opt_userns_fd == -1)
+    opt_unshare_user = true;
+
+  if (opt_unshare_user_try &&
+      stat ("/proc/self/ns/user", &sbuf) == 0)
     {
-      /* Here we create a second level userns inside the first one. This is
-         used for one or more of these reasons:
+      bool disabled = false;
 
-         * The 1st level namespace has a different uid/gid than the
-           requested due to requirements of beeing root in the first
-           level due for mounting devpts (opt_needs_devpts).
-
-         * To disable user namespaces we set max_user_namespaces and then
-           create the second namespace so that the sandbox cannot undo this
-           change.
-      */
-
-      if (opt_disable_userns)
+      /* RHEL7 has a kernel module parameter that lets you enable user namespaces */
+      if (stat ("/sys/module/user_namespace/parameters/enable", &sbuf) == 0)
         {
-          cleanup_fd int sysctl_fd = -1;
-
-          sysctl_fd = TEMP_FAILURE_RETRY (openat (proc_fd, "sys/user/max_user_namespaces", O_WRONLY));
-
-          if (sysctl_fd < 0)
-            die_with_error ("cannot open /proc/sys/user/max_user_namespaces");
-
-          if (write_to_fd (sysctl_fd, "1", 1) < 0)
-            die_with_error ("sysctl user.max_user_namespaces = 1");
+          cleanup_free char *enable = NULL;
+          enable = load_file_at (AT_FDCWD, "/sys/module/user_namespace/parameters/enable");
+          if (enable != NULL && enable[0] == 'N')
+            disabled = true;
         }
 
-      if (unshare (CLONE_NEWUSER))
-        die_with_error ("unshare user ns");
-
-      /* We're in a new user namespace, we got back the bounding set, clear it again */
-      drop_cap_bounding_set (false);
-
-      write_uid_gid_map (opt_sandbox_uid, ns_uid,
-                         opt_sandbox_gid, ns_gid,
-                         -1, false, false);
-    }
-
-  if (opt_disable_userns || opt_assert_userns_disabled)
-    {
-      /* Verify that we can't make a new userns again */
-      res = unshare (CLONE_NEWUSER);
-
-      if (res == 0)
-        die ("creation of new user namespaces was not disabled as requested");
-    }
-
-  /* All privileged ops are done now, so drop caps we don't need */
-  drop_privs (true);
-
-  if (opt_block_fd != -1)
-    {
-      char b[1];
-      (void) TEMP_FAILURE_RETRY (read (opt_block_fd, b, 1));
-      close (opt_block_fd);
-    }
-
-  if (opt_seccomp_fd != -1)
-    {
-      assert (seccomp_programs == NULL);
-      /* takes ownership of fd */
-      seccomp_program_new (&opt_seccomp_fd);
-    }
-
-  umask (old_umask);
-
-  new_cwd = "/";
-  if (opt_chdir_path)
-    {
-      if (chdir (opt_chdir_path))
-        die_with_error ("Can't chdir to %s", opt_chdir_path);
-      new_cwd = opt_chdir_path;
-    }
-  else if (chdir (old_cwd) == 0)
-    {
-      /* If the old cwd is mapped in the sandbox, go there */
-      new_cwd = old_cwd;
-    }
-  else
-    {
-      /* If the old cwd is not mapped, go to home */
-      const char *home = getenv ("HOME");
-      if (home != NULL &&
-          chdir (home) == 0)
-        new_cwd = home;
-    }
-  xsetenv ("PWD", new_cwd, 1);
-  free (old_cwd);
-
-  if (opt_new_session &&
-      setsid () == (pid_t) -1)
-    die_with_error ("setsid");
-
-  if (label_exec (opt_exec_label) == -1)
-    die_with_error ("label_exec %s", argv[0]);
-
-  debug ("forking for child");
-
-  if (!opt_as_pid_1 && (opt_unshare_pid || lock_files != NULL || opt_sync_fd_count > 0))
-    {
-      /* We have to have a pid 1 in the pid namespace, because
-       * otherwise we'll get a bunch of zombies as nothing reaps
-       * them. Alternatively if we're using sync_fd or lock_files we
-       * need some process to own these.
-       */
-
-      pid = fork ();
-      if (pid == -1)
-        die_with_error ("Can't fork for pid 1");
-
-      if (pid != 0)
+      /* Check for max_user_namespaces */
+      if (stat ("/proc/sys/user/max_user_namespaces", &sbuf) == 0)
         {
-          drop_all_caps (false);
+          cleanup_free char *max_user_ns = NULL;
+          max_user_ns = load_file_at (AT_FDCWD, "/proc/sys/user/max_user_namespaces");
+          if (max_user_ns != NULL && strcmp (max_user_ns, "0\n") == 0)
+            disabled = true;
+        }
 
-          /* Close fds in pid 1, except stdio and optionally event_fd
-             (for syncing pid 2 lifetime with monitor_child) and
-             opt_sync_fd (for syncing sandbox lifetime with outside
-             process).
-             Any other fds will been passed on to the child though. */
-          {
-            int *dont_close = xcalloc (opt_sync_fd_count + 2, sizeof (int));
-            int j = 0;
-            int k;
-            if (event_fd != -1)
-              dont_close[j++] = event_fd;
-            for (k = 0; k < opt_sync_fd_count; k++)
-              dont_close[j++] = opt_sync_fd[k];
-            dont_close[j++] = -1;
-            fdwalk (close_extra_fds, dont_close);
-            free (dont_close);
-          }
+      /* Debian lets you disable *unprivileged* user namespaces. However this is not
+         a problem if we're privileged, and if we're not then opt_unshare_user is true
+         already, and there is not much we can do, it's just a non-working setup. */
 
-          return do_init (event_fd, pid);
+      if (!disabled)
+        opt_unshare_user = true;
+    }
+
+  if (argc <= 0)
+    usage (EXIT_FAILURE, stderr);
+
+  debug ("Creating root mount point");
+
+  if (opt_sandbox_uid == (uid_t) -1)
+    opt_sandbox_uid = real_uid;
+  if (opt_sandbox_gid == (gid_t) -1)
+    opt_sandbox_gid = real_gid;
+
+  if (!opt_unshare_user && opt_userns_fd == -1 && opt_sandbox_uid != real_uid)
+    die ("Specifying --uid requires --unshare-user or --userns");
+
+  if (!opt_unshare_user && opt_userns_fd == -1 && opt_sandbox_gid != real_gid)
+    die ("Specifying --gid requires --unshare-user or --userns");
+
+  if (!opt_unshare_uts && opt_sandbox_hostname != NULL)
+    die ("Specifying --hostname requires --unshare-uts");
+
+  if (opt_as_pid_1 && !opt_unshare_pid)
+    die ("Specifying --as-pid-1 requires --unshare-pid");
+
+  if (opt_as_pid_1 && lock_files != NULL)
+    die ("Specifying --as-pid-1 and --lock-file is not permitted");
+
+  /* We need to read stuff from proc during the pivot_root dance, etc.
+     Lets keep a fd to it open */
+  proc_fd = TEMP_FAILURE_RETRY (open ("/proc", O_PATH));
+  if (proc_fd == -1)
+    die_with_error ("Can't open /proc");
+
+  debug ("creating new namespace");
+
+  if (opt_unshare_pid && !opt_as_pid_1)
+    {
+      event_fd = eventfd (0, EFD_CLOEXEC | EFD_NONBLOCK);
+      if (event_fd == -1)
+        die_with_error ("eventfd()");
+    }
+
+  /* We block sigchild here so that we can use signalfd in the monitor. */
+  block_sigchild ();
+
+  if (opt_unshare_cgroup)
+    {
+      if (stat ("/proc/self/ns/cgroup", &sbuf))
+        {
+          if (errno == ENOENT)
+            die ("Cannot create new cgroup namespace because the kernel does not support it");
+          else
+            die_with_error ("stat on /proc/self/ns/cgroup failed");
         }
     }
+  if (opt_unshare_cgroup_try)
+    opt_unshare_cgroup = !stat ("/proc/self/ns/cgroup", &sbuf);
 
-  debug ("launch executable %s", argv[0]);
-
-  if (proc_fd != -1)
-    close (proc_fd);
-
-  /* If we are using --as-pid-1 leak the sync fd into the sandbox.
-     --sync-fd will still work unless the container process doesn't close this file.  */
-  if (!opt_as_pid_1)
+  /* Track whether pre-exec setup finished if we're reporting process exit */
+  if (opt_json_status_fd != -1)
     {
-      int k;
-      for (k = 0; k < opt_sync_fd_count; k++)
-        close (opt_sync_fd[k]);
+      if (pipe2 (setup_finished_pipe, O_CLOEXEC) == -1)
+        die_with_error ("pipe2()");
     }
 
-  /* We want sigchild in the child */
-  unblock_sigchild ();
-
-  /* Optionally bind our lifecycle */
-  handle_die_with_parent ();
-
-  set_ambient_capabilities ();
-
-  if (opt_umask != -1)
-    umask ((mode_t) opt_umask);
-
-  /* Should be the last thing before execve() so that filters don't
-   * need to handle anything above */
-  seccomp_programs_apply ();
-
-  if (setup_finished_pipe[1] != -1)
-    {
-      char data = 0;
-      res = write_to_fd (setup_finished_pipe[1], &data, 1);
-      /* Ignore res, if e.g. the parent died and closed setup_finished_pipe[0]
-         we don't want to error out here */
-    }
-
-  exec_path = argv[0];
-  if (opt_argv0 != NULL)
-    argv[0] = (char *) opt_argv0;
-
-  if (execvp (exec_path, argv) == -1)
-    {
-      if (setup_finished_pipe[1] != -1)
-        {
-          int saved_errno = errno;
-          char data = 0;
-          res = write_to_fd (setup_finished_pipe[1], &data, 1);
-          errno = saved_errno;
-          /* Ignore res, if e.g. the parent died and closed setup_finished_pipe[0]
-             we don't want to error out here */
-        }
-      die_with_error ("execvp %s", exec_path);
-    }
-
-  return 0;
+  return spawn_legacy_sandbox (event_fd, setup_finished_pipe, argv);
 }
