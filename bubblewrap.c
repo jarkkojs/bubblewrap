@@ -21,6 +21,7 @@
 
 #include <poll.h>
 #include <sched.h>
+#include <stdint.h>
 #include <limits.h>
 #include <pwd.h>
 #include <grp.h>
@@ -870,6 +871,62 @@ openat_in_root (const char *root, const char *path, int flags)
   return safe_openat (root_fd, root, path, flags, 0);
 }
 
+static int
+try_userns_set_idmap (int   userns_fd,
+                      uid_t sandbox_uid,
+                      uid_t parent_uid,
+                      gid_t sandbox_gid,
+                      gid_t parent_gid,
+                      bool  deny_groups,
+                      bool  map_root)
+{
+  struct userns_idmap_extent uid_extents[2] = { { 0 } };
+  struct userns_idmap_extent gid_extents[2] = { { 0 } };
+  struct userns_idmap map = { 0 };
+  unsigned int nr_uid = 0;
+  unsigned int nr_gid = 0;
+  int r;
+
+  if (map_root && parent_uid != 0 && sandbox_uid != 0)
+    {
+      uid_extents[nr_uid].first = 0;
+      uid_extents[nr_uid].lower_first = overflow_uid;
+      uid_extents[nr_uid].count = 1;
+      nr_uid++;
+    }
+  uid_extents[nr_uid].first = sandbox_uid;
+  uid_extents[nr_uid].lower_first = parent_uid;
+  uid_extents[nr_uid].count = 1;
+  nr_uid++;
+
+  if (map_root && parent_gid != 0 && sandbox_gid != 0)
+    {
+      gid_extents[nr_gid].first = 0;
+      gid_extents[nr_gid].lower_first = overflow_gid;
+      gid_extents[nr_gid].count = 1;
+      nr_gid++;
+    }
+  gid_extents[nr_gid].first = sandbox_gid;
+  gid_extents[nr_gid].lower_first = parent_gid;
+  gid_extents[nr_gid].count = 1;
+  nr_gid++;
+
+  map.nr_uid_extents = nr_uid;
+  map.nr_gid_extents = nr_gid;
+  map.flags = deny_groups ? 0 : USERNS_SETGROUPS_ALLOWED;
+  map.uid_extents = (uintptr_t) uid_extents;
+  map.gid_extents = (uintptr_t) gid_extents;
+
+  r = ioctl (userns_fd, NS_SET_IDMAP, &map);
+  if (r < 0 && errno == EPERM && !deny_groups)
+    {
+      map.flags = 0;
+      r = ioctl (userns_fd, NS_SET_IDMAP, &map);
+    }
+
+  return r;
+}
+
 static void
 write_uid_gid_map (uid_t sandbox_uid,
                    uid_t parent_uid,
@@ -892,6 +949,21 @@ write_uid_gid_map (uid_t sandbox_uid,
   dir_fd = openat (proc_fd, dir, O_PATH);
   if (dir_fd < 0)
     die_with_error ("open /proc/%s failed", dir);
+
+  {
+    cleanup_fd int userns_fd = TEMP_FAILURE_RETRY (
+      openat (dir_fd, "ns/user", O_RDONLY | O_CLOEXEC));
+    if (userns_fd >= 0)
+      {
+        if (try_userns_set_idmap (userns_fd, sandbox_uid, parent_uid,
+                                  sandbox_gid, parent_gid,
+                                  deny_groups, map_root) == 0)
+          return;
+
+        if (errno != ENOTTY && errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP)
+          die_with_error ("setting up uid/gid map");
+      }
+  }
 
   if (map_root && parent_uid != 0 && sandbox_uid != 0)
     uid_map = xasprintf ("0 %d 1\n"
