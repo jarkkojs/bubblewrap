@@ -17,6 +17,13 @@ There is a feature in the Linux kernel called
 which allows unprivileged users to use container features. Bubblewrap uses these to
 build the sandbox, allowing any user to use the tool.
 
+When supported by the running kernel, bubblewrap opportunistically uses
+`userns_set_idmap()` to configure user namespace ID mappings and
+`nsexec_open()` with `CLONE_INTO_NSEXEC` to populate the sandbox mount
+namespace directly without `pivot_root()`, falling back to
+`/proc/<pid>/{uid_map,setgroups,gid_map}` and classic namespace cloning
+otherwise.
+
 Historically, bubblewrap also supported a setuid mode for systems where
 unprivileged user namespaces were not supported. However, this has been
 removed.
