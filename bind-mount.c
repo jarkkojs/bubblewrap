@@ -672,42 +672,72 @@ die_with_bind_result (bind_mount_result res,
 }
 
 static bind_mount_result
+mount_setattr_fd (int           dest_fd,
+                  const char   *dest_display,
+                  bind_option_t options,
+                  char        **failing_path)
+{
+  bool readonly = (options & BIND_READONLY) != 0;
+  bool devices = (options & BIND_DEVICES) != 0;
+  bool recursive = (options & BIND_RECURSIVE) != 0;
+  unsigned int setattr_flags = AT_EMPTY_PATH;
+  struct mount_attr attr = {
+    .attr_clr = 0,
+    .attr_set = MOUNT_ATTR_NOSUID,
+  };
+
+  debug ("Setting mount attributes (%s %s) on  \"%s\" %s",
+         readonly ? "ro" : "rw",
+         devices ? "dev" : "nodev",
+         dest_display,
+         recursive ? "recursively" : "only");
+
+  if (!devices)
+    attr.attr_set |= MOUNT_ATTR_NODEV;
+
+  if (readonly)
+    attr.attr_set |= MOUNT_ATTR_RDONLY;
+
+  if (recursive)
+    setattr_flags |= AT_RECURSIVE;
+
+  if (mount_setattr_wrapper (dest_fd, "", setattr_flags, &attr, sizeof (attr)) == 0)
+    {
+      debug ("-> success");
+      return BIND_MOUNT_SUCCESS;
+    }
+
+  if (failing_path != NULL)
+    *failing_path = xstrdup (dest_display);
+
+  return BIND_MOUNT_ERROR_MOUNT_SETATTR;
+}
+
+bind_mount_result
+bind_mount_apply_attrs (int           dest_fd,
+                        const char   *dest_display,
+                        bind_option_t options,
+                        char        **failing_path)
+{
+  return mount_setattr_fd (dest_fd, dest_display, options, failing_path);
+}
+
+static bind_mount_result
 mount_setattr_setup (const char *resolved_dest,
                      bind_option_t options,
                      char **failing_path)
 {
   static bool mount_attr_supported = true;
-  bool readonly = (options & BIND_READONLY) != 0;
-  bool devices = (options & BIND_DEVICES) != 0;
-  bool recursive = (options & BIND_RECURSIVE) != 0;
 
   if (mount_attr_supported && !opt_force_mount_setattr_fallback)
     {
-      struct mount_attr attr = {
-        .attr_clr = 0,
-        .attr_set = MOUNT_ATTR_NOSUID,
-      };
-
-      debug ("Setting mount attributes (%s %s) on  \"%s\" %s",
-             readonly ? "ro" : "rw",
-             devices ? "dev" : "nodev",
-             resolved_dest,
-             recursive ? "recursively" : "only");
-
-      if (!devices)
-        attr.attr_set |= MOUNT_ATTR_NODEV;
-
-      if (readonly)
-        attr.attr_set |= MOUNT_ATTR_RDONLY;
-
-      unsigned int setattr_flags = AT_EMPTY_PATH;
-
-      if (recursive)
-        setattr_flags |= AT_RECURSIVE;
+      bind_mount_result res;
+      char *attr_failing_path = NULL;
+      int saved_errno;
 
       /* reopen dest_fd after mount() */
       cleanup_fd int resolved_dest_fd =
-        TEMP_FAILURE_RETRY(open(resolved_dest, O_PATH | O_CLOEXEC));
+        TEMP_FAILURE_RETRY (open (resolved_dest, O_PATH | O_CLOEXEC));
       if (resolved_dest_fd < 0)
         {
           if (failing_path != NULL)
@@ -716,18 +746,22 @@ mount_setattr_setup (const char *resolved_dest,
           return BIND_MOUNT_ERROR_OPEN_FD;
         }
 
-      if (mount_setattr_wrapper (resolved_dest_fd, "", setattr_flags, &attr, sizeof(attr)) == 0)
-        {
-          debug ("-> success");
-          return BIND_MOUNT_SUCCESS;
-        }
-      else if (errno != ENOSYS)
+      res = mount_setattr_fd (resolved_dest_fd, resolved_dest, options, &attr_failing_path);
+      if (res == BIND_MOUNT_SUCCESS)
+        return BIND_MOUNT_SUCCESS;
+
+      saved_errno = errno;
+      if (saved_errno != ENOSYS)
         {
           if (failing_path != NULL)
-            *failing_path = xstrdup (resolved_dest);
-          return BIND_MOUNT_ERROR_MOUNT_SETATTR;
+            *failing_path = steal_pointer (&attr_failing_path);
+          else
+            free (attr_failing_path);
+          errno = saved_errno;
+          return res;
         }
 
+      free (attr_failing_path);
       debug ("-> Falling back");
     }
   /* mount_setattr(2) isn't available, so we'll have to do this the hard way: */
