@@ -41,6 +41,7 @@
 #include "utils.h"
 #include "network.h"
 #include "bind-mount.h"
+#include "runfd.h"
 
 #ifndef CLONE_NEWCGROUP
 #define CLONE_NEWCGROUP 0x02000000 /* New cgroup namespace */
@@ -484,17 +485,20 @@ report_child_exit_status (int exitc, int setup_finished_fd)
  * pid 1 via a signalfd for SIGCHLD, and exit with an error in this case.
  * This is to catch e.g. problems during setup. */
 static int
-monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
+monitor_child (int   event_fd,
+               pid_t child_pid,
+               int   setup_finished_fd,
+               int   runfd_fd)
 {
   int res;
   uint64_t val;
   ssize_t s;
   int signal_fd;
   sigset_t mask;
-  struct pollfd fds[2];
+  struct pollfd fds[3];
   int num_fds;
   struct signalfd_siginfo fdsi;
-  int dont_close[] = {-1, -1, -1, -1};
+  int dont_close[] = {-1, -1, -1, -1, -1};
   unsigned int j = 0;
   int exitc;
   pid_t died_pid;
@@ -508,7 +512,9 @@ monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
     dont_close[j++] = opt_json_status_fd;
   if (setup_finished_fd != -1)
     dont_close[j++] = setup_finished_fd;
-  assert (j < sizeof(dont_close)/sizeof(*dont_close));
+  if (runfd_fd != -1)
+    dont_close[j++] = runfd_fd;
+  assert (j < sizeof (dont_close) / sizeof (*dont_close));
   fdwalk (close_extra_fds, dont_close);
 
   sigemptyset (&mask);
@@ -523,14 +529,22 @@ monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
   fds[0].events = POLLIN;
   if (event_fd != -1)
     {
-      fds[1].fd = event_fd;
-      fds[1].events = POLLIN;
+      fds[num_fds].fd = event_fd;
+      fds[num_fds].events = POLLIN;
+      num_fds++;
+    }
+  if (runfd_fd != -1)
+    {
+      fds[num_fds].fd = runfd_fd;
+      fds[num_fds].events = POLLHUP;
       num_fds++;
     }
 
   while (1)
     {
-      fds[0].revents = fds[1].revents = 0;
+      int k;
+      for (k = 0; k < num_fds; k++)
+        fds[k].revents = 0;
       res = poll (fds, num_fds, -1);
       if (res == -1 && errno != EINTR)
         die_with_error ("poll");
@@ -567,6 +581,24 @@ monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
           if (died_pid == child_pid)
             {
               exitc = propagate_exit_status (died_status);
+              report_child_exit_status (exitc, setup_finished_fd);
+              return exitc;
+            }
+        }
+
+      if (runfd_fd != -1)
+        {
+          siginfo_t si = { 0 };
+          if (runfd_wait (runfd_fd, &si, WEXITED | WNOHANG) == 0 &&
+              si.si_pid != 0)
+            {
+              (void) waitpid (child_pid, NULL, WNOHANG);
+              if (si.si_code == CLD_EXITED)
+                exitc = si.si_status;
+              else if (si.si_code == CLD_KILLED || si.si_code == CLD_DUMPED)
+                exitc = 128 + si.si_status;
+              else
+                exitc = 255;
               report_child_exit_status (exitc, setup_finished_fd);
               return exitc;
             }
@@ -2863,6 +2895,10 @@ parse_args_recurse (int          *argcp,
             {
               opt_force_mount_setattr_fallback = true;
             }
+          else if (strcmp (val, "force-runfd-fallback") == 0)
+            {
+              opt_force_runfd_fallback = true;
+            }
           else if (strcmp (val, "print-assumed-kernel") == 0)
             {
 #ifdef HAVE_ASSUMED_KERNEL
@@ -3015,7 +3051,8 @@ static int
 report_and_monitor_sandbox (pid_t child_pid,
                             int   event_fd,
                             int   child_wait_fd,
-                            int   setup_finished_fd)
+                            int   setup_finished_fd,
+                            int   runfd_fd)
 {
   uint64_t val;
   int res UNUSED;
@@ -3066,7 +3103,7 @@ report_and_monitor_sandbox (pid_t child_pid,
       close (child_wait_fd);
     }
 
-  return monitor_child (event_fd, child_pid, setup_finished_fd);
+  return monitor_child (event_fd, child_pid, setup_finished_fd, runfd_fd);
 }
 
 static int
@@ -3368,7 +3405,7 @@ spawn_legacy_sandbox (int    event_fd,
           close (intermediate_pids_sockets[0]);
         }
 
-      return report_and_monitor_sandbox (pid, event_fd, child_wait_fd, setup_finished_pipe[0]);
+      return report_and_monitor_sandbox (pid, event_fd, child_wait_fd, setup_finished_pipe[0], -1);
     }
 
   if (opt_pidns_fd != -1)
@@ -3559,6 +3596,950 @@ spawn_legacy_sandbox (int    event_fd,
                                   ns_uid, ns_gid, old_umask, old_cwd, argv);
 }
 
+typedef enum
+{
+  RUNFD_REQ_STAT_SOURCE,
+  RUNFD_REQ_ATTACH_SOURCE,
+  RUNFD_REQ_MOUNT_OP,
+  RUNFD_REQ_MOUNT_DEV_TMPFS,
+  RUNFD_REQ_MOUNT_DEV_SUBMOUNTS,
+  RUNFD_REQ_ATTACH_DATA_FD,
+  RUNFD_REQ_DONE,
+} RunfdReqType;
+
+typedef struct
+{
+  RunfdReqType type;
+  size_t          op_index;
+} RunfdSetupReq;
+
+typedef struct
+{
+  bool exists;
+  int  source_mode;
+} RunfdSetupResp;
+
+static bool
+errno_is_runfd_unsupported (int errsv)
+{
+  return errsv == ENOSYS ||
+         errsv == EINVAL ||
+         errsv == EOPNOTSUPP ||
+         errsv == ENOTTY ||
+         errsv == EPERM ||
+         errsv == EACCES;
+}
+
+static bool
+can_use_runfd (SetupOp **ret_root_op)
+{
+  SetupOp *op;
+  SetupOp *root_op = NULL;
+  bool seen_fs_op = false;
+
+  *ret_root_op = NULL;
+
+  if (opt_force_runfd_fallback ||
+      opt_force_openat_fallback ||
+      opt_force_mount_setattr_fallback)
+    return false;
+
+  if (!opt_unshare_user || !opt_unshare_pid)
+    return false;
+
+  if (opt_userns_fd != -1 ||
+      opt_userns2_fd != -1 ||
+      opt_pidns_fd != -1 ||
+      opt_userns_block_fd != -1)
+    return false;
+
+  for (op = ops; op != NULL; op = op->next)
+    {
+      switch (op->type)
+        {
+        case SETUP_OVERLAY_MOUNT:
+        case SETUP_TMP_OVERLAY_MOUNT:
+        case SETUP_RO_OVERLAY_MOUNT:
+        case SETUP_OVERLAY_SRC:
+          return false;
+
+        case SETUP_SET_HOSTNAME:
+          break;
+
+        case SETUP_BIND_MOUNT:
+        case SETUP_RO_BIND_MOUNT:
+        case SETUP_DEV_BIND_MOUNT:
+        case SETUP_MOUNT_TMPFS:
+          if (op->dest != NULL && path_equal (op->dest, "/"))
+            {
+              if (seen_fs_op || (op->flags & ALLOW_NOTEXIST) != 0)
+                return false;
+              root_op = op;
+            }
+          seen_fs_op = true;
+          break;
+
+        case SETUP_MOUNT_PROC:
+        case SETUP_MOUNT_DEV:
+        case SETUP_MOUNT_MQUEUE:
+        case SETUP_MAKE_BIND_FILE:
+        case SETUP_MAKE_RO_BIND_FILE:
+          if (op->dest != NULL && path_equal (op->dest, "/"))
+            return false;
+          seen_fs_op = true;
+          break;
+
+        case SETUP_MAKE_DIR:
+        case SETUP_MAKE_FILE:
+        case SETUP_MAKE_SYMLINK:
+        case SETUP_REMOUNT_RO_NO_RECURSIVE:
+        case SETUP_CHMOD:
+          if (op->type == SETUP_MAKE_SYMLINK &&
+              op->dest != NULL && path_equal (op->dest, "/"))
+            return false;
+          seen_fs_op = true;
+          break;
+
+        default:
+          return false;
+        }
+    }
+
+  *ret_root_op = root_op;
+  return true;
+}
+
+static int
+open_host_source_fd (const SetupOp *op,
+                     int           *ret_mode,
+                     bool           die_on_error)
+{
+  cleanup_fd int fd = -1;
+  int mode;
+
+  assert (op->source != NULL);
+
+  if (has_path_prefix (op->source, "/proc"))
+    {
+      fd = TEMP_FAILURE_RETRY (open (op->source, O_PATH | O_CLOEXEC));
+      if (fd < 0)
+        {
+          if ((op->flags & ALLOW_NOTEXIST) && errno == ENOENT)
+            return -2;
+          if (!die_on_error)
+            return -1;
+          die_with_error ("Can't open source %s", op->source);
+        }
+    }
+  else
+    {
+      cleanup_free char *resolved = realpath (op->source, NULL);
+      if (resolved == NULL)
+        {
+          if ((op->flags & ALLOW_NOTEXIST) && errno == ENOENT)
+            return -2;
+          if (!die_on_error)
+            return -1;
+          die_with_error ("Can't find source path %s", op->source);
+        }
+
+      fd = TEMP_FAILURE_RETRY (open (resolved, O_PATH | O_CLOEXEC));
+      if (fd < 0)
+        {
+          if ((op->flags & ALLOW_NOTEXIST) && errno == ENOENT)
+            return -2;
+          if (!die_on_error)
+            return -1;
+          die_with_error ("Can't open source %s", op->source);
+        }
+    }
+
+  mode = get_file_mode (fd);
+  if (mode < 0)
+    {
+      if ((op->flags & ALLOW_NOTEXIST) && errno == ENOENT)
+        return -2;
+      if (!die_on_error)
+        return -1;
+      die_with_error ("Can't get type of source %s", op->source);
+    }
+
+  *ret_mode = mode;
+  return steal_fd (&fd);
+}
+
+static SetupOp *
+get_op_by_index (size_t target_idx)
+{
+  SetupOp *op;
+  size_t idx = 0;
+
+  for (op = ops; op != NULL; op = op->next, idx++)
+    {
+      if (idx == target_idx)
+        return op;
+    }
+
+  die ("Invalid setup op index %zu", target_idx);
+}
+
+static void
+runfd_send_req (int                sock_fd,
+                 RunfdReqType    type,
+                 size_t             op_index,
+                 RunfdSetupResp *ret_resp)
+{
+  RunfdSetupReq req = {
+    .type = type,
+    .op_index = op_index,
+  };
+  RunfdSetupResp resp = { 0 };
+  ssize_t n;
+
+  n = TEMP_FAILURE_RETRY (send (sock_fd, &req, sizeof (req), MSG_NOSIGNAL));
+  if (n != (ssize_t) sizeof (req))
+    _exit (1);
+
+  if (type == RUNFD_REQ_DONE)
+    return;
+
+  n = TEMP_FAILURE_RETRY (recv (sock_fd, &resp, sizeof (resp), 0));
+  if (n != (ssize_t) sizeof (resp))
+    _exit (1);
+
+  if (ret_resp != NULL)
+    *ret_resp = resp;
+}
+
+static void
+apply_runfd_bind_attrs (const char   *dest_path,
+                         bind_option_t options,
+                         const char   *src_display)
+{
+  cleanup_fd int dest_fd = -1;
+  char *failing_path = NULL;
+  bind_mount_result bind_result;
+
+  dest_fd = openat_in_root ("/", dest_path, O_PATH | O_NOFOLLOW);
+  if (dest_fd < 0)
+    die_with_error ("Can't reopen %s", dest_path);
+
+  bind_result = bind_mount_apply_attrs (dest_fd, dest_path, options, &failing_path);
+  if (bind_result != BIND_MOUNT_SUCCESS)
+    {
+      if (src_display != NULL)
+        die_with_bind_result (bind_result, errno, failing_path,
+                              "Can't bind mount %s on %s", src_display, dest_path);
+      else
+        die_with_bind_result (bind_result, errno, failing_path,
+                              "Can't remount readonly on %s", dest_path);
+    }
+
+  assert (failing_path == NULL);
+}
+
+static void
+chmod_in_runfd_root (const char *dest_path,
+                      int         perms)
+{
+  cleanup_fd int check_fd = -1;
+  cleanup_free char *copy = NULL;
+  size_t len;
+  char *slash;
+
+  /* Verify path resolves strictly inside "/" without symlink escape */
+  check_fd = openat_in_root ("/", dest_path, O_PATH | O_NOFOLLOW);
+  if (check_fd < 0)
+    die_with_error ("Can't open %s", dest_path);
+
+  copy = xstrdup (dest_path);
+  len = strlen (copy);
+  while (len > 1 && copy[len - 1] == '/')
+    copy[--len] = '\0';
+
+  if (strcmp (copy, "/") == 0)
+    {
+      if (chmod ("/", perms) != 0)
+        die_with_error ("Can't chmod %#o %s", perms, dest_path);
+      return;
+    }
+
+  slash = strrchr (copy, '/');
+  if (slash == NULL)
+    {
+      cleanup_fd int root_dir_fd = openat_in_root ("/", "/", O_DIRECTORY | O_PATH | O_CLOEXEC);
+      if (root_dir_fd < 0 || fchmodat (root_dir_fd, copy, perms, 0) != 0)
+        die_with_error ("Can't chmod %#o %s", perms, dest_path);
+    }
+  else
+    {
+      const char *parent_path = (slash == copy) ? "/" : copy;
+      const char *base_name = slash + 1;
+      cleanup_fd int parent_dir_fd = -1;
+
+      *slash = '\0';
+      parent_dir_fd = openat_in_root ("/", parent_path, O_DIRECTORY | O_PATH | O_CLOEXEC);
+      if (parent_dir_fd < 0 || fchmodat (parent_dir_fd, base_name, perms, 0) != 0)
+        die_with_error ("Can't chmod %#o %s", perms, dest_path);
+    }
+}
+
+static void
+setup_runfd_ops (int            sock_fd,
+                  const SetupOp *root_op)
+{
+  static const char *const devnodes[] = { "null", "zero", "full", "random", "urandom", "tty" };
+  static const char *const stdionodes[] = { "stdin", "stdout", "stderr" };
+  static const char *const cover_proc_dirs[] = { "sys", "sysrq-trigger", "irq", "bus" };
+  SetupOp *op;
+  size_t op_idx = 0;
+
+  for (op = ops; op != NULL; op = op->next, op_idx++)
+    {
+      cleanup_fd int dest_fd = -1;
+      cleanup_fd int parent_fd = -1;
+      cleanup_free char *name = NULL;
+      int source_mode = 0;
+      unsigned int i;
+
+      if (op == root_op)
+        {
+          if (op->type == SETUP_BIND_MOUNT ||
+              op->type == SETUP_RO_BIND_MOUNT ||
+              op->type == SETUP_DEV_BIND_MOUNT)
+            {
+              bind_option_t bind_flags = BIND_RECURSIVE;
+
+              if (opt_not_a_security_boundary)
+                bind_flags |= BIND_FAIL_OPEN;
+              if (op->type == SETUP_RO_BIND_MOUNT)
+                bind_flags |= BIND_READONLY;
+              if (op->type == SETUP_DEV_BIND_MOUNT)
+                bind_flags |= BIND_DEVICES;
+
+              apply_runfd_bind_attrs ("/", bind_flags, op->source);
+              verify_and_close_bind_fd (&op->fd, "/", op->dest);
+            }
+          continue;
+        }
+
+      if (op->source != NULL && op->type != SETUP_MAKE_SYMLINK)
+        {
+          RunfdSetupResp resp = { 0 };
+
+          runfd_send_req (sock_fd, RUNFD_REQ_STAT_SOURCE, op_idx, &resp);
+          if (!resp.exists)
+            continue;
+          source_mode = resp.source_mode;
+        }
+
+      if (op->dest != NULL && (op->flags & NO_CREATE_DEST) == 0)
+        dest_fd = prepare_op_dest (op, "/", source_mode, &parent_fd, &name);
+
+      switch (op->type)
+        {
+        case SETUP_RO_BIND_MOUNT:
+        case SETUP_DEV_BIND_MOUNT:
+        case SETUP_BIND_MOUNT:
+          {
+            bind_option_t bind_flags = BIND_RECURSIVE;
+
+            if (opt_not_a_security_boundary)
+              bind_flags |= BIND_FAIL_OPEN;
+            if (op->type == SETUP_RO_BIND_MOUNT)
+              bind_flags |= BIND_READONLY;
+            if (op->type == SETUP_DEV_BIND_MOUNT)
+              bind_flags |= BIND_DEVICES;
+
+            runfd_send_req (sock_fd, RUNFD_REQ_ATTACH_SOURCE, op_idx, NULL);
+            apply_runfd_bind_attrs (op->dest, bind_flags, op->source);
+            verify_and_close_bind_fd (&op->fd, "/", op->dest);
+            break;
+          }
+
+        case SETUP_REMOUNT_RO_NO_RECURSIVE:
+          apply_runfd_bind_attrs (op->dest, BIND_READONLY, NULL);
+          break;
+
+        case SETUP_MOUNT_PROC:
+          {
+            cleanup_fd int proc_dir_fd = -1;
+
+            runfd_send_req (sock_fd, RUNFD_REQ_MOUNT_OP, op_idx, NULL);
+
+            proc_dir_fd = openat_in_root ("/", op->dest,
+                                          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (proc_dir_fd < 0)
+              die_with_error ("Can't reopen %s", op->dest);
+
+            for (i = 0; i < N_ELEMENTS (cover_proc_dirs); i++)
+              {
+                if (faccessat (proc_dir_fd, cover_proc_dirs[i], W_OK, 0) < 0)
+                  {
+                    if (errno == EACCES || errno == ENOENT || errno == EROFS)
+                      continue;
+                    die_with_error ("Can't access %s/%s", op->dest, cover_proc_dirs[i]);
+                  }
+
+                if (fchdir (proc_dir_fd) != 0)
+                  die_with_error ("fchdir %s", op->dest);
+                if (mount (cover_proc_dirs[i], cover_proc_dirs[i], NULL,
+                           MS_SILENT | MS_BIND | MS_REC, NULL) != 0)
+                  die_with_mount_error ("Can't bind mount %s/%s", op->dest, cover_proc_dirs[i]);
+                if (chdir ("/") != 0)
+                  die_with_error ("chdir /");
+
+                {
+                  cleanup_fd int subdir_fd = TEMP_FAILURE_RETRY (
+                    openat (proc_dir_fd, cover_proc_dirs[i], O_PATH | O_NOFOLLOW | O_CLOEXEC));
+                  char *failing_path = NULL;
+                  bind_mount_result bind_result;
+
+                  if (subdir_fd < 0)
+                    die_with_error ("Can't open %s/%s", op->dest, cover_proc_dirs[i]);
+
+                  bind_result = bind_mount_apply_attrs (subdir_fd, cover_proc_dirs[i],
+                                                        BIND_RECURSIVE | BIND_READONLY,
+                                                        &failing_path);
+                  if (bind_result != BIND_MOUNT_SUCCESS)
+                    die_with_bind_result (bind_result, errno, failing_path,
+                                          "Can't bind mount %s on %s",
+                                          cover_proc_dirs[i], cover_proc_dirs[i]);
+                }
+              }
+            break;
+          }
+
+        case SETUP_MOUNT_DEV:
+          {
+            runfd_send_req (sock_fd, RUNFD_REQ_MOUNT_DEV_TMPFS, op_idx, NULL);
+
+            close (dest_fd);
+            dest_fd = openat_in_root ("/", op->dest, O_PATH | O_NOFOLLOW);
+            if (dest_fd < 0)
+              die_with_error ("Can't reopen %s", op->dest);
+
+            for (i = 0; i < N_ELEMENTS (devnodes); i++)
+              {
+                cleanup_fd int node_fd = ensure_node_at (dest_fd, devnodes[i],
+                                                         NODE_TYPE_FILE, 0444, false);
+                if (node_fd < 0)
+                  die_with_error ("Can't create file %s/%s", op->dest, devnodes[i]);
+              }
+
+            for (i = 0; i < N_ELEMENTS (stdionodes); i++)
+              {
+                cleanup_free char *target = xasprintf ("/proc/self/fd/%u", i);
+                if (symlinkat (target, dest_fd, stdionodes[i]) < 0)
+                  die_with_error ("Can't create symlink %s/%s", op->dest, stdionodes[i]);
+              }
+
+            if (symlinkat ("/proc/self/fd", dest_fd, "fd") < 0)
+              die_with_error ("Can't create symlink %s/fd", op->dest);
+            if (symlinkat ("/proc/kcore", dest_fd, "core") < 0)
+              die_with_error ("Can't create symlink %s/core", op->dest);
+
+            if (mkdirat (dest_fd, "shm", 0755) == -1)
+              die_with_error ("Can't create %s/shm", op->dest);
+            if (mkdirat (dest_fd, "pts", 0755) == -1)
+              die_with_error ("Can't create %s/pts", op->dest);
+            if (symlinkat ("pts/ptmx", dest_fd, "ptmx") != 0)
+              die_with_error ("Can't make symlink at %s/ptmx", op->dest);
+
+            if (host_tty_dev != NULL && *host_tty_dev != 0)
+              {
+                cleanup_fd int console_fd = ensure_node_at (dest_fd, "console",
+                                                            NODE_TYPE_FILE, 0444, false);
+                if (console_fd < 0)
+                  die_with_error ("creating %s/console", op->dest);
+              }
+
+            runfd_send_req (sock_fd, RUNFD_REQ_MOUNT_DEV_SUBMOUNTS, op_idx, NULL);
+
+            for (i = 0; i < N_ELEMENTS (devnodes); i++)
+              {
+                cleanup_free char *node_dest = strconcat3 (op->dest, "/", devnodes[i]);
+                cleanup_free char *node_src = strconcat ("/dev/", devnodes[i]);
+                apply_runfd_bind_attrs (node_dest, BIND_RECURSIVE | BIND_DEVICES, node_src);
+              }
+
+            if (host_tty_dev != NULL && *host_tty_dev != 0)
+              {
+                cleanup_free char *console_dest = strconcat (op->dest, "/console");
+                apply_runfd_bind_attrs (console_dest, BIND_RECURSIVE | BIND_DEVICES, host_tty_dev);
+              }
+
+            break;
+          }
+
+        case SETUP_MOUNT_TMPFS:
+          assert (op->perms >= 0);
+          assert (op->perms <= 07777);
+          runfd_send_req (sock_fd, RUNFD_REQ_MOUNT_OP, op_idx, NULL);
+          break;
+
+        case SETUP_MOUNT_MQUEUE:
+          runfd_send_req (sock_fd, RUNFD_REQ_MOUNT_OP, op_idx, NULL);
+          break;
+
+        case SETUP_MAKE_DIR:
+          assert (op->perms >= 0);
+          assert (op->perms <= 07777);
+          break;
+
+        case SETUP_CHMOD:
+          assert (op->perms >= 0);
+          assert (op->perms <= 07777);
+          chmod_in_runfd_root (op->dest, op->perms);
+          break;
+
+        case SETUP_MAKE_FILE:
+          assert (op->perms >= 0);
+          assert (op->perms <= 07777);
+          if (copy_file_data (op->fd, dest_fd) != 0)
+            die_with_error ("Can't write data to file %s", op->dest);
+          close (op->fd);
+          op->fd = -1;
+          break;
+
+        case SETUP_MAKE_BIND_FILE:
+        case SETUP_MAKE_RO_BIND_FILE:
+          assert (op->perms >= 0);
+          assert (op->perms <= 07777);
+          runfd_send_req (sock_fd, RUNFD_REQ_ATTACH_DATA_FD, op_idx, NULL);
+          close (op->fd);
+          op->fd = -1;
+          apply_runfd_bind_attrs (op->dest,
+                                   BIND_RECURSIVE |
+                                   (op->type == SETUP_MAKE_RO_BIND_FILE ? BIND_READONLY : 0),
+                                    "tmpfile");
+          break;
+
+        case SETUP_MAKE_SYMLINK:
+          create_symlink_at (parent_fd, name, op->source, op->dest);
+          break;
+
+        case SETUP_SET_HOSTNAME:
+          assert (op->dest != NULL);
+          if (sethostname (op->dest, strlen (op->dest)) != 0)
+            die_with_error ("Can't set hostname to %s", op->dest);
+          break;
+
+        case SETUP_OVERLAY_MOUNT:
+        case SETUP_RO_OVERLAY_MOUNT:
+        case SETUP_TMP_OVERLAY_MOUNT:
+        case SETUP_OVERLAY_SRC:
+        default:
+          die ("Unexpected type %d", op->type);
+        }
+    }
+
+  runfd_send_req (sock_fd, RUNFD_REQ_DONE, 0, NULL);
+}
+
+static void
+serve_runfd_setup (int sock_fd,
+                    int runfd_fd,
+                    int ul_mntns_fd)
+{
+  static const char *const devnodes[] = { "null", "zero", "full", "random", "urandom", "tty" };
+  cleanup_fd int pending_source_fd = -1;
+  size_t pending_op_index = (size_t) -1;
+
+  while (true)
+    {
+      RunfdSetupReq req = { 0 };
+      RunfdSetupResp resp = { 0 };
+      SetupOp *op;
+      ssize_t n;
+
+      n = TEMP_FAILURE_RETRY (recv (sock_fd, &req, sizeof (req), 0));
+      if (n == 0)
+        return;
+      if (n < 0)
+        die_with_error ("recv runfd setup request");
+      if (n != (ssize_t) sizeof (req))
+        die ("Short read on runfd setup socket");
+
+      if (req.type == RUNFD_REQ_DONE)
+        return;
+
+      op = get_op_by_index (req.op_index);
+
+      switch (req.type)
+        {
+        case RUNFD_REQ_STAT_SOURCE:
+          {
+            int mode = 0;
+            int fd;
+
+            if (pending_source_fd != -1)
+              {
+                close (pending_source_fd);
+                pending_source_fd = -1;
+              }
+
+            fd = open_host_source_fd (op, &mode, true);
+            if (fd == -2)
+              {
+                resp.exists = false;
+              }
+            else
+              {
+                pending_source_fd = fd;
+                pending_op_index = req.op_index;
+                resp.exists = true;
+                resp.source_mode = mode;
+              }
+            break;
+          }
+
+        case RUNFD_REQ_ATTACH_SOURCE:
+          if (pending_source_fd < 0 || pending_op_index != req.op_index)
+            die ("Missing prepared source fd for %s", op->dest);
+          if (runfd_clone_mount (pending_source_fd, "", ul_mntns_fd, op->dest, false) < 0)
+            die_with_mount_error ("Can't bind mount %s on %s", op->source, op->dest);
+          close (pending_source_fd);
+          pending_source_fd = -1;
+          break;
+
+        case RUNFD_REQ_MOUNT_OP:
+          if (op->type == SETUP_MOUNT_TMPFS)
+            {
+              cleanup_free char *opt = format_tmpfs_options (op->perms, op->size);
+              if (runfd_mount_in_mntns (runfd_fd, ul_mntns_fd, "tmpfs", op->dest,
+                                           "tmpfs", MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
+                                           opt, false) < 0)
+                die_with_mount_error ("Can't mount tmpfs on %s", op->dest);
+            }
+          else if (op->type == SETUP_MOUNT_PROC)
+            {
+              if (runfd_mount_in_mntns (runfd_fd, ul_mntns_fd, "proc", op->dest,
+                                           "proc",
+                                           MOUNT_ATTR_NOSUID | MOUNT_ATTR_NOEXEC | MOUNT_ATTR_NODEV,
+                                           NULL, false) < 0)
+                die_with_mount_error ("Can't mount proc on %s", op->dest);
+            }
+          else if (op->type == SETUP_MOUNT_MQUEUE)
+            {
+              if (runfd_mount_in_mntns (runfd_fd, ul_mntns_fd, "mqueue", op->dest,
+                                           "mqueue", 0, NULL, false) < 0)
+                die_with_mount_error ("Can't mount mqueue on %s", op->dest);
+            }
+          else
+            {
+              die ("Unexpected runfd mount op %d", op->type);
+            }
+          break;
+
+        case RUNFD_REQ_MOUNT_DEV_TMPFS:
+          {
+            cleanup_free char *opt = format_tmpfs_options (0755, 0);
+            if (runfd_mount_in_mntns (runfd_fd, ul_mntns_fd, "tmpfs", op->dest,
+                                         "tmpfs", MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
+                                         opt, false) < 0)
+              die_with_mount_error ("Can't mount tmpfs on %s", op->dest);
+            break;
+          }
+
+        case RUNFD_REQ_MOUNT_DEV_SUBMOUNTS:
+          {
+            unsigned int i;
+            cleanup_free char *pts_dest = strconcat (op->dest, "/pts");
+
+            for (i = 0; i < N_ELEMENTS (devnodes); i++)
+              {
+                cleanup_free char *node_src = strconcat ("/dev/", devnodes[i]);
+                cleanup_free char *node_dest = strconcat3 (op->dest, "/", devnodes[i]);
+                cleanup_fd int dev_fd = TEMP_FAILURE_RETRY (
+                  open (node_src, O_PATH | O_CLOEXEC));
+
+                if (dev_fd < 0)
+                  die_with_error ("Can't open source %s", node_src);
+                if (runfd_clone_mount (dev_fd, "", ul_mntns_fd, node_dest, false) < 0)
+                  die_with_mount_error ("Can't bind mount %s on %s", node_src, node_dest);
+              }
+
+            if (runfd_mount_in_mntns (runfd_fd, ul_mntns_fd, "devpts", pts_dest,
+                                         "devpts", MOUNT_ATTR_NOSUID | MOUNT_ATTR_NOEXEC,
+                                         "newinstance,ptmxmode=0666,mode=620", false) < 0)
+              die_with_mount_error ("Can't mount devpts on %s/pts", op->dest);
+
+            if (host_tty_dev != NULL && *host_tty_dev != 0)
+              {
+                cleanup_free char *console_dest = strconcat (op->dest, "/console");
+                cleanup_fd int tty_fd = TEMP_FAILURE_RETRY (
+                  open (host_tty_dev, O_PATH | O_CLOEXEC));
+
+                if (tty_fd < 0)
+                  die_with_error ("Can't open source %s", host_tty_dev);
+                if (runfd_clone_mount (tty_fd, "", ul_mntns_fd, console_dest, false) < 0)
+                  die_with_mount_error ("Can't bind mount %s on %s", host_tty_dev, console_dest);
+              }
+            break;
+          }
+
+        case RUNFD_REQ_ATTACH_DATA_FD:
+          {
+            char tmp_template[] = "/tmp/.bwrap-bindfile-XXXXXX";
+            char shm_template[] = "/dev/shm/.bwrap-bindfile-XXXXXX";
+            char *used_path = tmp_template;
+            cleanup_fd int tmp_fd = mkstemp (tmp_template);
+
+            if (tmp_fd < 0)
+              {
+                used_path = shm_template;
+                tmp_fd = mkstemp (shm_template);
+              }
+            if (tmp_fd < 0)
+              die_with_error ("Can't create tmpfile for %s", op->dest);
+
+            if (fchmod (tmp_fd, op->perms) != 0)
+              {
+                unlink (used_path);
+                die_with_error ("Can't set mode %#o on file to be used for %s",
+                                op->perms, op->dest);
+              }
+
+            if (copy_file_data (op->fd, tmp_fd) != 0)
+              {
+                unlink (used_path);
+                die_with_error ("Can't write data to file %s", op->dest);
+              }
+
+            if (runfd_clone_mount (tmp_fd, "", ul_mntns_fd, op->dest, false) < 0)
+              {
+                int saved_errno = errno;
+                unlink (used_path);
+                errno = saved_errno;
+                die_with_mount_error ("Can't bind mount tmpfile on %s", op->dest);
+              }
+
+            unlink (used_path);
+            close (op->fd);
+            op->fd = -1;
+            break;
+          }
+
+        case RUNFD_REQ_DONE:
+        default:
+          die ("Unexpected runfd setup request %d", req.type);
+        }
+
+      n = TEMP_FAILURE_RETRY (send (sock_fd, &resp, sizeof (resp), MSG_NOSIGNAL));
+      if (n < 0 && errno == EPIPE)
+        return;
+      if (n != (ssize_t) sizeof (resp))
+        die_with_error ("send runfd setup response");
+    }
+}
+
+static bool
+try_spawn_runfd_sandbox (int    event_fd,
+                          int    setup_finished_pipe[2],
+                          char **argv,
+                          int   *ret_exit_code)
+{
+  SetupOp *root_op = NULL;
+  cleanup_fd int runfd_fd = -1;
+  cleanup_fd int ul_userns_fd = -1;
+  cleanup_fd int ul_mntns_fd = -1;
+  cleanup_fd int root_src_fd = -1;
+  int setup_sockets[2] = { -1, -1 };
+  unsigned int ul_flags;
+  uid_t ns_uid;
+  gid_t ns_gid;
+  char *old_cwd = NULL;
+  pid_t pid;
+
+  if (!can_use_runfd (&root_op))
+    return false;
+
+  if (root_op != NULL && root_op->type != SETUP_MOUNT_TMPFS)
+    {
+      int root_mode = 0;
+
+      root_src_fd = open_host_source_fd (root_op, &root_mode, false);
+      if (root_src_fd < 0 || root_mode != S_IFDIR)
+        return false;
+    }
+
+  ul_flags = opt_die_with_parent ? RUNFD_AUTOKILL : 0;
+  runfd_fd = runfd_open_checked (ul_flags);
+  if (runfd_fd < 0)
+    {
+      if (errno_is_runfd_unsupported (errno))
+        return false;
+      if (errno == ENOSPC)
+        die ("Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)");
+      die_with_error ("Creating runfd failed");
+    }
+
+  ul_userns_fd = runfd_get_nsfd (runfd_fd, CLONE_NEWUSER);
+  if (ul_userns_fd < 0)
+    {
+      if (errno_is_runfd_unsupported (errno))
+        return false;
+      die_with_error ("Obtaining runfd user namespace failed");
+    }
+
+  ul_mntns_fd = runfd_get_nsfd (runfd_fd, CLONE_NEWNS);
+  if (ul_mntns_fd < 0)
+    {
+      if (errno_is_runfd_unsupported (errno))
+        return false;
+      die_with_error ("Obtaining runfd mount namespace failed");
+    }
+
+  if (!opt_unshare_ipc && runfd_share_proc_ns (runfd_fd, proc_fd, "ipc") < 0)
+    {
+      if (errno_is_runfd_unsupported (errno))
+        return false;
+      die_with_error ("Sharing host IPC namespace with runfd failed");
+    }
+
+  if (!opt_unshare_uts && runfd_share_proc_ns (runfd_fd, proc_fd, "uts") < 0)
+    {
+      if (errno_is_runfd_unsupported (errno))
+        return false;
+      die_with_error ("Sharing host UTS namespace with runfd failed");
+    }
+
+  if (!opt_unshare_net && runfd_share_proc_ns (runfd_fd, proc_fd, "net") < 0)
+    {
+      if (errno_is_runfd_unsupported (errno))
+        return false;
+      die_with_error ("Sharing host network namespace with runfd failed");
+    }
+
+  if (!opt_unshare_cgroup && runfd_share_proc_ns (runfd_fd, proc_fd, "cgroup") < 0)
+    {
+      if (errno_is_runfd_unsupported (errno))
+        return false;
+      die_with_error ("Sharing host cgroup namespace with runfd failed");
+    }
+
+  if (runfd_share_proc_ns (runfd_fd, proc_fd, "time") < 0)
+    {
+      if (errno_is_runfd_unsupported (errno))
+        return false;
+      die_with_error ("Sharing host time namespace with runfd failed");
+    }
+
+  ns_uid = opt_sandbox_uid;
+  ns_gid = opt_sandbox_gid;
+  if (opt_needs_devpts)
+    {
+      ns_uid = 0;
+      ns_gid = 0;
+    }
+
+  if (try_userns_set_idmap (ul_userns_fd, ns_uid, real_uid,
+                            ns_gid, real_gid, true, false) < 0)
+    {
+      if (errno_is_runfd_unsupported (errno))
+        return false;
+      die_with_error ("setting up runfd uid/gid map");
+    }
+
+  if (root_op == NULL)
+    {
+      cleanup_free char *opt = format_tmpfs_options (0755, 0);
+      if (runfd_mount_in_mntns (runfd_fd, ul_mntns_fd, "tmpfs", "/",
+                                   "tmpfs", MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
+                                   opt, false) < 0)
+        {
+          if (errno_is_runfd_unsupported (errno))
+            return false;
+          die_with_mount_error ("Failed to mount runfd root tmpfs");
+        }
+    }
+  else if (root_op->type == SETUP_MOUNT_TMPFS)
+    {
+      cleanup_free char *opt = format_tmpfs_options (root_op->perms, root_op->size);
+      if (runfd_mount_in_mntns (runfd_fd, ul_mntns_fd, "tmpfs", "/",
+                                   "tmpfs", MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
+                                   opt, false) < 0)
+        {
+          if (errno_is_runfd_unsupported (errno))
+            return false;
+          die_with_mount_error ("Can't mount tmpfs on /");
+        }
+    }
+  else
+    {
+      if (runfd_clone_mount (root_src_fd, "", ul_mntns_fd, "/", false) < 0)
+        {
+          if (errno_is_runfd_unsupported (errno))
+            return false;
+          die_with_mount_error ("Can't bind mount %s on /", root_op->source);
+        }
+    }
+
+  if (socketpair (AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, setup_sockets) != 0)
+    die_with_error ("socketpair()");
+
+  old_cwd = get_current_dir_name ();
+
+  pid = runfd_clone_into (runfd_fd, 0);
+  if (pid < 0)
+    {
+      int saved_errno = errno;
+      close (setup_sockets[0]);
+      close (setup_sockets[1]);
+      free (old_cwd);
+      errno = saved_errno;
+      if (errno_is_runfd_unsupported (errno))
+        return false;
+      die_with_error ("Cloning into runfd failed");
+    }
+
+  if (pid == 0)
+    {
+      mode_t old_umask;
+
+      close (setup_sockets[0]);
+      if (opt_info_fd != -1)
+        close (opt_info_fd);
+      if (opt_json_status_fd != -1)
+        close (opt_json_status_fd);
+
+      close (steal_fd (&runfd_fd));
+      close (steal_fd (&ul_userns_fd));
+      close (steal_fd (&ul_mntns_fd));
+      if (root_src_fd != -1)
+        close (steal_fd (&root_src_fd));
+
+      switch_to_user_with_privs ();
+
+      if (opt_unshare_net)
+        loopback_setup ();
+
+      old_umask = umask (0);
+
+      setup_runfd_ops (setup_sockets[1], root_op);
+      close (setup_sockets[1]);
+      close_ops_fd ();
+
+      *ret_exit_code = finish_sandbox_and_exec (event_fd, setup_finished_pipe[1],
+                                                ns_uid, ns_gid, old_umask, old_cwd, argv);
+      return true;
+    }
+
+  free (old_cwd);
+  close (setup_sockets[1]);
+  if (root_src_fd != -1)
+    close (steal_fd (&root_src_fd));
+
+  serve_runfd_setup (setup_sockets[0], runfd_fd, ul_mntns_fd);
+  close (setup_sockets[0]);
+
+  *ret_exit_code = report_and_monitor_sandbox (pid, event_fd, -1,
+                                               setup_finished_pipe[0],
+                                               steal_fd (&runfd_fd));
+  return true;
+}
+
 int
 main (int    argc,
       char **argv)
@@ -3735,6 +4716,13 @@ main (int    argc,
       if (pipe2 (setup_finished_pipe, O_CLOEXEC) == -1)
         die_with_error ("pipe2()");
     }
+
+  {
+    int runfd_exit_code = 0;
+
+    if (try_spawn_runfd_sandbox (event_fd, setup_finished_pipe, argv, &runfd_exit_code))
+      return runfd_exit_code;
+  }
 
   return spawn_legacy_sandbox (event_fd, setup_finished_pipe, argv);
 }
