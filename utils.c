@@ -1106,32 +1106,103 @@ strappend_escape_for_mount_options (StringBuilder *dest, const char *src)
 }
 
 
-/* Enable mount_setattr for systems where the kernel is new enough but
- * the glibc may lag behind, like it might happen with the Steam runtime.
- *
- * This could be expanded for other architectures, but these seem like
- * the most likely to be backported to old LTS operating systems */
+#if defined(_MIPS_SIM)
+#  if _MIPS_SIM == _ABIO32
+#    define BWRAP_SYSCALL_BASE 4000
+#  elif _MIPS_SIM == _ABI64
+#    define BWRAP_SYSCALL_BASE 5000
+#  elif _MIPS_SIM == _ABIN32
+#    define BWRAP_SYSCALL_BASE 6000
+#  else
+#    error "Unknown MIPS ABI"
+#  endif
+#elif defined(__ia64__)
+#  define BWRAP_SYSCALL_BASE 1024
+#elif defined(__alpha__)
+#  define BWRAP_SYSCALL_BASE 110
+#elif defined(__x86_64__) && defined(__ILP32__)
+#  define BWRAP_SYSCALL_BASE 0x40000000
+#else
+#  define BWRAP_SYSCALL_BASE 0
+#endif
+
+/* Enable mount_setattr and new mount/runfd syscalls for systems where
+ * the kernel is new enough but libc headers may lag behind. */
+#ifndef __NR_move_mount
+#  define __NR_move_mount (BWRAP_SYSCALL_BASE + 429)
+#endif
+
+#ifndef __NR_fsopen
+#  define __NR_fsopen (BWRAP_SYSCALL_BASE + 430)
+#endif
+
+#ifndef __NR_fsconfig
+#  define __NR_fsconfig (BWRAP_SYSCALL_BASE + 431)
+#endif
+
+#ifndef __NR_fsmount
+#  define __NR_fsmount (BWRAP_SYSCALL_BASE + 432)
+#endif
+
 #ifndef __NR_mount_setattr
-# if (defined(__x86_64__) && defined(__LP64__)) \
-     || defined(__i386__) \
-     || (defined(__aarch64__) && defined(__LP64__))
-#   define __NR_mount_setattr 442
-# endif
+#  define __NR_mount_setattr (BWRAP_SYSCALL_BASE + 442)
+#endif
+
+#if !defined(__NR_runfd) && !defined(__ia64__)
+#  define __NR_runfd (BWRAP_SYSCALL_BASE + 473)
 #endif
 
 int
 mount_setattr_wrapper (int dirfd, const char *path, unsigned int flags,
                        struct mount_attr *attr, size_t size)
 {
-#ifdef __NR_mount_setattr
   return syscall (__NR_mount_setattr, dirfd, path, flags, attr, size);
+}
+
+int
+runfd_wrapper (unsigned int flags)
+{
+#ifdef __NR_runfd
+  return (int) syscall (__NR_runfd, flags);
 #else
-  (void) dirfd;
-  (void) path;
   (void) flags;
-  (void) attr;
-  (void) size;
   errno = ENOSYS;
   return -1;
 #endif
+}
+
+int
+fsopen_wrapper (const char   *fs_name,
+                unsigned int  flags)
+{
+  return (int) syscall (__NR_fsopen, fs_name, flags);
+}
+
+int
+fsconfig_wrapper (int          fs_fd,
+                  unsigned int cmd,
+                  const char  *key,
+                  const void  *value,
+                  int          aux)
+{
+  return (int) syscall (__NR_fsconfig, fs_fd, cmd, key, value, aux);
+}
+
+int
+fsmount_wrapper (int          fs_fd,
+                 unsigned int flags,
+                 unsigned int attr_flags)
+{
+  return (int) syscall (__NR_fsmount, fs_fd, flags, attr_flags);
+}
+
+int
+move_mount_wrapper (int          from_dfd,
+                    const char  *from_pathname,
+                    int          to_dfd,
+                    const char  *to_pathname,
+                    unsigned int flags)
+{
+  return (int) syscall (__NR_move_mount, from_dfd, from_pathname,
+                        to_dfd, to_pathname, flags);
 }
